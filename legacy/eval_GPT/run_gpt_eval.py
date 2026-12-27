@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import pickle as pkl
 import openai
 import yaml
@@ -11,6 +12,10 @@ from collections import defaultdict
 from openai.error import RateLimitError
 import backoff
 from functools import lru_cache
+
+
+HERE = Path(__file__).resolve().parent
+PROJECT = HERE.parents[1]
 
 
 def prompt_direct_inferring(context, target):
@@ -50,7 +55,7 @@ def prompt_for_polarity_label(context, polarity_expr):
 
 def preprocess_data(dataname, config):
     def read_file(dataname, config):
-        test_file = os.path.join('../', config.data_dir, dataname,
+        test_file = os.path.join(PROJECT, config.data_dir, dataname,
                                  '{}_Test_Gold_Implicit_Labeled_preprocess_finetune.pkl'.format(dataname.capitalize()))
         test_data = pkl.load(open(test_file, 'rb'))
         return test_data
@@ -73,7 +78,7 @@ def preprocess_data(dataname, config):
 
 
 def prepare_data(args, config):
-    path = os.path.join('../', config.preprocessed_dir,
+    path = os.path.join(PROJECT, config.preprocessed_dir,
                         '{}_{}_{}.pkl'.format(args.data_name, config.model_size, config.model_path).replace(
                             '/', '-'))
 
@@ -134,7 +139,7 @@ def eval_run(args):
     for line in tqdm(data[:]):
         i += 1
 
-        with open(f'counter_{dataname}.txt', 'r', encoding='utf8') as f:
+        with open(HERE / f'counter_{dataname}.txt', 'r', encoding='utf8') as f:
             counter = f.read().strip()
         if i <= int(counter): continue
 
@@ -165,14 +170,14 @@ def eval_run(args):
                          step_lb_prompt + "\n" + output_lb + "\n" + \
                          'gold: ' + label_list[label] + "\tpredicted: " + label_list[output] + "\n\n\n"
 
-        with open(f'output_{dataname}.txt', 'a', encoding='utf8') as f:
+        with open(HERE / f'output_{dataname}.txt', 'a', encoding='utf8') as f:
             f.write(reasoning_text)
 
-        with open(f'counter_{dataname}.txt', 'w', encoding='utf8') as f:
+        with open(HERE / f'counter_{dataname}.txt', 'w', encoding='utf8') as f:
             f.write(str(i))
 
     # post-calculate results.
-    with open(f'output_{dataname}.txt', 'r', encoding='utf8') as f:
+    with open(HERE / f'output_{dataname}.txt', 'r', encoding='utf8') as f:
         content = f.readlines()
 
     is_implicits = []
@@ -213,7 +218,7 @@ if __name__ == '__main__':
                         help='your openai api_key')
     parser.add_argument('-d', '--data_name', default='laptops', choices=['restaurants', 'laptops'],
                         help='eval on which semeval data name')
-    parser.add_argument('-f', '--config', default='../config/config.yaml', help='config file')
+    parser.add_argument('-f', '--config', default=str(PROJECT / "config/config.yaml"), help='config file')
     # parser.add_argument('-s', '--save_file', default='laptops', help='file name to save the output of reasoning trace')
     args = parser.parse_args()
     openai.api_key = args.openai_key

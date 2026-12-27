@@ -1,4 +1,19 @@
 import argparse
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('-c', '--cuda_index', default=0)
+    parser.add_argument('-r', '--reasoning', default='thor', choices=['prompt', 'thor'],
+                        help='with one-step prompt or multi-step thor reasoning')
+    parser.add_argument('-z', '--zero_shot', action='store_true', default=False,
+                        help='running under zero-shot mode or fine-tune mode')
+    parser.add_argument('-d', '--data_name', default='debug', choices=['restaurants', 'laptops', 'debug'],
+                        help='semeval data name')
+    parser.add_argument('-f', '--config', default='./config/debug_config.yaml', help='config file')
+    parser.add_argument('-ckpt', '--checkpoint_path', default='', help='path to model checkpoint')
+
+    args = parser.parse_args()
+
 import yaml
 import torch
 #from attrdict import AttrDict
@@ -23,8 +38,14 @@ class Template:
 
         if torch.backends.mps.is_available():
             config.device = torch.device("mps")
+            print("MPS is available. Device: MPS")
+        elif torch.cuda.is_available():
+            config.device = torch.device("cuda")
+            print("CUDA is available. Device:", torch.cuda.get_device_name(0))
         else:
             config.device = torch.device("cpu")
+            print("CUDA & MPS is not available. Using CPU.")
+
         names = [config.model_size, config.dataname]
         config.save_name = '_'.join(list(map(str, names))) + '_{}.pth.tar'
         self.config = config
@@ -33,6 +54,8 @@ class Template:
 
     def forward(self):
         (self.trainLoader, self.validLoader, self.testLoader), self.config = MyDataLoader(self.config).get_data()
+        #(self.trainLoader, self.validLoader, self.testLoader), self.config = NewDataLoader(self.config).get_data()
+
 
         self.model = LLMBackbone(config=self.config).to(self.config.device)
         self.config = load_params_LLM(self.config, self.model, self.trainLoader)
@@ -75,17 +98,5 @@ class Template:
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument('-c', '--cuda_index', default=0)
-    parser.add_argument('-r', '--reasoning', default='thor', choices=['prompt', 'thor'],
-                        help='with one-step prompt or multi-step thor reasoning')
-    parser.add_argument('-z', '--zero_shot', action='store_true', default=False,
-                        help='running under zero-shot mode or fine-tune mode')
-    parser.add_argument('-d', '--data_name', default='restaurants', choices=['restaurants', 'laptops'],
-                        help='semeval data name')
-    parser.add_argument('-f', '--config', default='./config/config.yaml', help='config file')
-    parser.add_argument('-ckpt', '--checkpoint_path', default='', help='path to model checkpoint')
-
-    args = parser.parse_args()
     template = Template(args)
     template.forward()

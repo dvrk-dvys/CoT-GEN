@@ -1,0 +1,48 @@
+# DEBUG CONFIG - Fast iterations, minimal memory, immediate feedback
+# Use with: python -m legacy.train -d debug -f ./config/debug_config.yaml
+
+data_dir: 'data'
+preprocessed_dir: 'data/preprocessed'
+target_dir: 'data/save'
+preprocessed_dir_colab: '/content/drive/MyDrive/preprocess'
+target_dir_colab: '/content/drive/MyDrive/models'
+
+# Model config
+model_path: 'google/flan-t5-base'
+model_size: 'base'
+label_list: ['positive', 'negative', 'neutral']
+
+# REDUCED DIMENSIONS for memory savings
+emb_dim: 128                    # Reduced from 300
+output_channels: 32             # Reduced from 100
+speaker_emb_dims: 128           # Reduced from 300
+project_dims: 128               # Reduced from 300
+
+# CRITICAL MEMORY FIXES
+max_length: 64                  # Reduced from 300 (major memory saver)
+batch_size: 2                   # Reduced from 64 (critical for debugging)
+epoch_size: 3                   # Reduced from 20 (quick feedback)
+
+# Training params
+train_mode: random
+filters: [3,4,5]
+dropout: 0.3                    # Slightly reduced
+shuffle: True
+
+# AGGRESSIVE LEARNING for fast debugging
+learning_rate: 1e-4             # Keep higher for debugging
+bert_lr: 5e-5                   # Reduced from 2e-4
+patience: 10                    # Much reduced from 100
+max_grad_norm: 1.0
+warmup_proportion: 0.05         # Reduced from 0.1
+gradient_accumulation_steps: 4  # Increased from 1 (effective batch = 8)
+adam_epsilon: 1e-8
+warmup_steps: 20                # Added some warmup
+weight_decay: 0.001             # Reduced from 0.01
+seed: 42
+
+# BALANCED LOSS WEIGHTS (fix the convergence issue)
+target_loss_alpha: 0.25         # Increased from 0.10
+implicitness_loss_alpha: 0.35   # Increased from 0.10 (your main innovation!)
+sentiment_loss_alpha: 0.25      # Reduced from 0.60 (was dominating)
+approximation_loss_alpha: 0.15  # Increased from 0.10
