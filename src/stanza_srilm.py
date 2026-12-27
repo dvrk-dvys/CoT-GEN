@@ -1,15 +1,30 @@
+
 import stanza
 import pandas as pd
 from typing import List
 from stanza.models.common.doc import Document
-from stanza_batch import batch
 from src.utils import runtime
-#import toma
+import os
+
 
 class NLPTextAnalyzer:
     def __init__(self):
-        stanza.download('en')
-        self.nlp = stanza.Pipeline('en', use_gpu=True)
+        # Check if stanza resources exist before downloading
+        stanza_resources_path = os.path.expanduser('~/stanza_resources')
+        en_path = os.path.join(stanza_resources_path, 'en')
+
+        if not os.path.exists(en_path):
+            print("Stanza English models not found. Downloading...")
+            stanza.download('en', verbose=True)
+        else:
+            print("Stanza English models found, skipping download.")
+
+        # Initialize pipeline with CPU-only and simpler processors
+        try:
+            self.nlp = stanza.Pipeline('en', use_gpu=False, processors='tokenize,pos,lemma,depparse,ner')
+        except Exception as e:
+            print(f"Warning: Failed to initialize full pipeline ({e}). Using minimal pipeline.")
+            self.nlp = stanza.Pipeline('en', use_gpu=False, processors='tokenize,pos')
 
     def gen_analysis(self, text):
         doc = self.nlp(text)

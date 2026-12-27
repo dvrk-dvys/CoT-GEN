@@ -1,4 +1,3 @@
-import argparse
 import math
 import pickle
 import os
@@ -6,6 +5,12 @@ import sys
 import re
 import time
 from functools import wraps
+
+if __name__ == "__main__":
+    from legacy.generator_cli import parse_generator_args
+
+    args = parse_generator_args(optimized=True)
+
 import yaml
 import numpy as np
 import pandas as pd
@@ -35,7 +40,7 @@ from pyspark.sql.types import StructType, StructField, StringType, ArrayType, In
 from openai import OpenAI
 from distutils.util import strtobool
 from src.utils import prompt_direct_inferring, prompt_direct_inferring_masked, prompt_for_aspect_inferring
-from src.preprocess_utils import NLPTextAnalyzer, parse_arguments
+from src.preprocess_utils import NLPTextAnalyzer
 
 
 def _calculate_tree_stats_standalone(row):
@@ -200,7 +205,6 @@ class OptimizedGenDataset:
         for k, v in vars(args).items():
             setattr(config, k, v)
         self.config = config
-        self.config['openai_token'] = os.getenv("OPENAI_API_KEY")
         self.input_file_path = args.raw_file_path
         self.stanza_file_path = args.stanza_file_path
         self.output_file_path = args.out_file_path
@@ -1158,31 +1162,8 @@ class OptimizedGenDataset:
 
 
 if __name__ == '__main__':
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("OPENAI_API_KEY is not set in the environment.")
-
-    raw_file_path = './data/raw/TTCommentExporter-7226101187500723498-201-comments.csv'
-    debug_out_parquet_path = "./data/gen/debug_train_dataframe.parquet"
-    out_pkl_path = './data/gen/Tiktok_Train_Implicit_Labeled_preprocess_finetune.pkl'
-
-    pre_args = parse_arguments(stanza=False, nltk=True, spacy=True)
-    preprocessor = NLPTextAnalyzer(args=pre_args)
-    comments = preprocessor.read_CSV(raw_file_path)
+    preprocessor = NLPTextAnalyzer(args=args)
+    comments = preprocessor.read_CSV(args.raw_file_path)
     nlp_feature_df = preprocessor.construct_nlp_feature_df(comments, 'comments')
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('-c', '--config', default='./config/genconfig.yaml', help='config file')
-    parser.add_argument('-r', '--raw_file_path', default=raw_file_path)
-    parser.add_argument('-s', '--stanza_file_path', default='')
-    parser.add_argument('-r_col', '--raw_text_col', default='Comment')
-    parser.add_argument('-o', '--out_file_path', default=debug_out_parquet_path)
-    parser.add_argument('-o_col', '--out_text_col', default='raw_text')
-    parser.add_argument('-of', '--output_format', default='pkl', choices=['xml', 'json', 'pkl'])
-    parser.add_argument('-pkl', '--output_pkl_path', default=out_pkl_path)
-
-    args = parser.parse_args()
-    
-    # Use the optimized version
     gen = OptimizedGenDataset(args=args, pre_nlp=nlp_feature_df)
     gen.run()

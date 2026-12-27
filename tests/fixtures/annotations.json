@@ -1,0 +1,13 @@
+{
+  "comments": [
+    {"sentence_id":"004","aspects":[]},
+    {"sentence_id":"003","aspects":[
+      {"term":"screen","start":11,"end":17,"implicit":true,"polarity":"neutral","opinion_words":null,"evidence":"Second mention"}]},
+    {"sentence_id":"002","aspects":[
+      {"term":"screen","start":0,"end":6,"implicit":true,"polarity":"neutral","opinion_words":null,"evidence":"First mention"},
+      {"term":"screen","start":11,"end":17,"implicit":true,"polarity":"neutral","opinion_words":null,"evidence":"Repeated mention"}]},
+    {"sentence_id":"001","aspects":[
+      {"term":"screen","start":5,"end":11,"implicit":false,"polarity":"positive","opinion_words":"Good","evidence":"Good"},
+      {"term":"battery","start":17,"end":24,"implicit":false,"polarity":"negative","opinion_words":"Bad","evidence":"Bad"}]}
+  ]
+}

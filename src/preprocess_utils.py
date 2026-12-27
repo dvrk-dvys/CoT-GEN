@@ -3,7 +3,6 @@ import stanza
 import pandas as pd
 from typing import List
 from stanza.models.common.doc import Document
-from stanza_batch import batch
 from src.utils import runtime
 #import toma
 import nltk
@@ -232,14 +231,16 @@ def parse_arguments(stanza=True, nltk=False, spacy=False):
 if __name__ == '__main__':
     args = parse_arguments(stanza=False, nltk=True, spacy=True)
     analyzer = NLPTextAnalyzer(args=args)
-    raw_tt = '/Users/jordanharris/Code/THOR-GEN/data/raw/TTCommentExporter-7226101187500723498-201-comments.csv'
+    raw_tt = '/Users/jordanharris/Code/CoT-GEN/data/raw/TTCommentExporter-7226101187500723498-201-comments.csv'
     comments = analyzer.read_CSV(raw_tt)
-    nlp_feature_df = analyzer.construct_nlp_feature_df(comments, 'comments')
-    print(nlp_feature_df)
+
+    print(comments.head())
+    #nlp_feature_df = analyzer.construct_nlp_feature_df(comments, 'comments')
+    #print(nlp_feature_df)
 
 
     train_parquet_path = "/Users/jordanharris/Code/THOR-GEN/data/gen/keep_train_dataframe.parquet"
-    csv_output_path = "/Users/jordanharris/Code/THOR-GEN/data/gen/stanza-7226101187500723498-201.parquet.csv"
+    csv_output_path = "/Users/jordanharris/Code/THOR-GEN/data/gen/stanza-7226101187500723498-201.csv"
     parquet_output_path = "/Users/jordanharris/Code/THOR-GEN/data/gen/stanza-7226101187500723498-201.parquet"
 
     # Example usage for a Parquet file

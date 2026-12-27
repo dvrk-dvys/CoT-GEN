@@ -1,4 +1,3 @@
-import argparse
 import math
 import pickle
 import os
@@ -6,6 +5,12 @@ import sys
 import re
 import time
 from functools import wraps
+
+if __name__ == "__main__":
+    from legacy.generator_cli import parse_generator_args
+
+    args = parse_generator_args(optimized=False)
+
 import yaml
 import numpy as np
 import pandas as pd
@@ -24,7 +29,9 @@ import torch
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import Row
-from pyspark.sql.functions import explode, col, expr, array_join, upper, rank, desc, asc, length, arrays_zip #left
+from pyspark.sql.functions import posexplode, explode, col, expr, array_join, upper, rank, desc, asc, length, arrays_zip #left
+from pyspark.sql.window import Window
+from pyspark.sql.functions import row_number
 from pyspark.sql.functions import lit, udf, monotonically_increasing_id, pandas_udf, PandasUDFType
 from pyspark.sql.functions import unix_timestamp, from_unixtime
 from pyspark.sql.types import StructType, StructField, StringType, ArrayType, IntegerType, BinaryType, BooleanType, \
@@ -32,7 +39,7 @@ from pyspark.sql.types import StructType, StructField, StringType, ArrayType, In
 from openai import OpenAI
 from distutils.util import strtobool
 from src.utils import prompt_direct_inferring, prompt_direct_inferring_masked, prompt_for_aspect_inferring
-from src.preprocess_utils import NLPTextAnalyzer, parse_arguments
+from src.preprocess_utils import NLPTextAnalyzer
 
 '''
 todo:
@@ -262,7 +269,6 @@ class genDataset:
         for k, v in vars(args).items():
             setattr(config, k, v)
         self.config = config
-        self.config['openai_token'] = os.getenv("OPENAI_API_KEY")
         self.input_file_path = args.raw_file_path
         self.stanza_file_path = args.stanza_file_path
         self.output_file_path = args.out_file_path
@@ -287,6 +293,10 @@ class genDataset:
         self.spark_session = (SparkSession.builder
                               .master("local[*]")
                               .appName("TiktokComments")
+                              .config("spark.driver.memory", "4g")
+                              .config("spark.executor.memory", "4g")
+                              .config("spark.sql.adaptive.enabled", "true")
+                              .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
                               .getOrCreate())
 
         self.csv_schema = StructType([
@@ -403,10 +413,17 @@ class genDataset:
 
         self.base_df, self.raw_input_array = self.initialize_df(self.raw_text_col, self.out_text_col)
 
+
+
+
     @staticmethod
     @udf(returnType=DoubleType())
     def calc_shannon_entropy(text):
+        if text is None or text == "":
+            return 0.0
         tokens = text.split()
+        if len(tokens) == 0:
+            return 0.0
         freq_dist = Counter(tokens)
         total_tokens = len(tokens)
         prob_dist = {token: count / total_tokens for token, count in freq_dist.items()}
@@ -532,18 +549,42 @@ class genDataset:
         return df
 
     def initialize_df(self, raw_text_column, out_text_col):
-        base_df = (
+        
+        print(f"Reading CSV file: {self.input_file_path}")
+        print(f"Raw text column: {raw_text_column}")
+        
+        # First read the CSV without any transformations to debug
+        raw_df = (
             self.spark_session.read
             .schema(self.csv_schema)
-            .csv(f"{self.input_file_path}", header=True, inferSchema=True)
+            .option("quote", '"')
+            .option("escape", '"')
+            .option("ignoreLeadingWhiteSpace", "true")
+            .option("ignoreTrailingWhiteSpace", "true")
+            .option("emptyValue", "")
+            .option("nullValue", "")
+            #.option("multiLine", "true")
+            .csv(f"{self.input_file_path}", header=True)
+        )
+
+        raw_df = raw_df.na.fill({"Reply Count": 0})
+
+        print(f"Raw DF loaded - Rows: {raw_df.count()}, Columns: {len(raw_df.columns)}")
+        print("Raw DF sample:")
+        raw_df.select("Comment ID", "Comment", "Username").show(3, truncate=False)
+        
+        base_df = (
+            raw_df
+            .filter(col(raw_text_column).isNotNull() & (col(raw_text_column) != ""))
             .withColumn("shannon_entropy", self.calc_shannon_entropy(col(raw_text_column)))
             .withColumn("Comment Time", from_unixtime(unix_timestamp(col("Comment Time"), "dd/MM/yyyy, HH:mm:ss")))
             #.orderBy(col("Comment Time"))
-            .orderBy([asc('Comment'), desc(length(col('Comment')))]) #asc(col("Comment Time")),
+            #.orderBy([desc('Digg Count')])
+            .orderBy([desc('Digg Count'), asc('Comment'), desc(length(col('Comment')))]) #asc(col("Comment Time")),
             .withColumn("index", monotonically_increasing_id())
             #.limit(30)
         )
-        print('Initialize DF:')
+        print('Initialize DF (after processing):')
         base_df.show(self.batch_size)
 
         self.pre_nlp_df = (
@@ -567,6 +608,8 @@ class genDataset:
 
         @udf(returnType=DoubleType())
         def mutual_information_udf(text):
+            if text is None or text == "":
+                return 0.0
             prob_dist = prob_dist_broadcast.value
             joint_prob_dist = joint_prob_dist_broadcast.value
             tokens = text.lower().split()
@@ -585,6 +628,8 @@ class genDataset:
 
         @udf(returnType=DoubleType())
         def surprisal_udf(text):
+            if text is None or text == "":
+                return 0.0
             trigram_probabilities = trigram_probabilities_broadcast.value
             words = text.lower().split()
             surprisals = []
@@ -601,6 +646,8 @@ class genDataset:
 
         @udf(returnType=DoubleType())
         def perplexity_udf(text):
+            if text is None or text == "":
+                return 0.0
             trigram_probabilities = trigram_probabilities_broadcast.value
             words = text.lower().split()
             N = len(words)
@@ -790,39 +837,63 @@ class genDataset:
             prep_col = []
             reasoning_col = []
             for x in nests:
-                if isinstance(x.aspectTerm, list):
-                    prep_col.append(x.aspectTerm)
-                    prep = []
-                    for y in range(len(x.aspectTerm)):
-                        try:
-                            prep.append(x.reasoning_steps[y].explanation)
-                        except:
-                            print()
-                    reasoning_col.append(prep)
-                else:
-                    prep_col.append([x.aspectTerm])
-                    reasoning_col.append([x.reasoning_steps[0].explanation])
+                # Apply your fix here - use getattr instead of direct attribute access
+                if hasattr(x, exploded_col_name):
+                    attr_value = getattr(x, exploded_col_name)
+                    if isinstance(attr_value, list):
+                        prep_col.append(attr_value)
+                        prep = []
+                        for y in range(len(attr_value)):
+                            #try:
+                             #   prep.append(x.reasoning_steps[y].explanation)
+                            #except:
+                            #    prep.append("No reasoning provided")
+
+                            try:
+                                prep.append(x.reasoning_steps[y].explanation)
+                            except IndexError as e:
+                                print(f"Missing reasoning for aspect {y}: {e}")
+                                prep.append("Missing reasoning (IndexError)")
+                            except AttributeError as e:
+                                print(f"Reasoning attribute error for aspect {y}: {e}")
+                                prep.append("Missing reasoning (AttributeError)")
+                            except Exception as e:
+                                print(f"Other error for aspect {y}: {e}")
+                                prep.append(f"Missing reasoning ({type(e).__name__})")
+                        reasoning_col.append(prep)
+                    else:
+                        prep_col.append([attr_value])
+                        reasoning_col.append([x.reasoning_steps[0].explanation])
 
             zip_data = [(id, nest, reason) for id, nest, reason in zip(uuid, prep_col, reasoning_col)]
 
             explode_schema = StructType([
                 StructField(uuid_col_name, StringType(), True),
-                StructField(exploded_col_name, StringType(), True),
-                StructField('reasoning', StringType(), True)
+                StructField(exploded_col_name, ArrayType(StringType()), True),
+                StructField('reasoning', ArrayType(StringType()),  True)
             ])
 
-            nests = self.spark_session.createDataFrame(zip_data, [uuid_col_name, exploded_col_name, 'reasoning'], schema=explode_schema)
+            nests = self.spark_session.createDataFrame(zip_data, schema=explode_schema)
 
         unioned_df = df.join(nests, uuid_col_name, "left")
         # Use arrays_zip to combine 'aspectTerm' and 'reasoning'
         unioned_df = unioned_df.withColumn('zipped_col', arrays_zip(exploded_col_name, 'reasoning'))
+        unioned_df = unioned_df.drop(exploded_col_name) #!!!! watch this
+
         print('Joined Batch + Aspects')
         unioned_df.show()
+
+
+        #try:
         flat_df = unioned_df.withColumn('zipped_col', explode('zipped_col'))
+        #except:
+        #    print()
+
         flat_df = flat_df.withColumn('aspectTerm', col('zipped_col.aspectTerm'))
         flat_df = flat_df.withColumn('reasoning', col('zipped_col.reasoning'))
+        #######flat_df = flat_df.orderBy(desc(col("index")))
+        #---------------------
         flat_df = flat_df.drop('zipped_col')
-        flat_df = flat_df.orderBy(desc(col("index")))
         print('Exploded DF')
         flat_df.show()
         flat_list = flat_df.select(exploded_col_name).rdd.flatMap(lambda x: x).collect()
@@ -831,23 +902,35 @@ class genDataset:
 
     @rest_after_run(sleep_seconds=4)
     def explode_df(self, df, uuid, uuid_col_name, nests, exploded_col_name, type):
-        if type == dict:
-            prep_col = []
-            for x in nests:
-                if isinstance(x, dict):
-                    if isinstance(x[exploded_col_name], list):
-                        prep_col.append(x[exploded_col_name])
-                    else:
-                        prep_col.append([x[exploded_col_name]])
-            zip_data = [(id, nest) for id, nest in zip(uuid, prep_col)]
-            nests = self.spark_session.createDataFrame(zip_data, [uuid_col_name, exploded_col_name])
-        elif type == list:
-            schema = StructType([
-                StructField(uuid_col_name, StringType(), False),
-                StructField(exploded_col_name, ArrayType(ArrayType(IntegerType())), True)
-            ])
-            zip_data = [(id, nest) for id, nest in zip(uuid, nests)]
-            nests = self.spark_session.createDataFrame(zip_data, schema=schema)
+        prep_col = []
+        for x in nests:
+            if hasattr(x, exploded_col_name):
+                attr_value = getattr(x, exploded_col_name)  # Use getattr instead of x[exploded_col_name]
+                if isinstance(attr_value, list):
+                    prep_col.append(attr_value)
+                else:
+                    prep_col.append([attr_value])
+
+        zip_data = [(id, nest) for id, nest in zip(uuid, prep_col)]
+        nests = self.spark_session.createDataFrame(zip_data, [uuid_col_name, exploded_col_name])
+
+        #if type == dict:
+        #    prep_col = []
+        #    for x in nests:
+        #        if isinstance(x, dict):
+        #            if isinstance(x[exploded_col_name], list):
+        #                prep_col.append(x[exploded_col_name])
+        #            else:
+        #                prep_col.append([x[exploded_col_name]])
+        #    zip_data = [(id, nest) for id, nest in zip(uuid, prep_col)]
+        #    nests = self.spark_session.createDataFrame(zip_data, [uuid_col_name, exploded_col_name])
+        #elif type == list:
+        #    schema = StructType([
+        #        StructField(uuid_col_name, StringType(), False),
+        #        StructField(exploded_col_name, ArrayType(ArrayType(IntegerType())), True)
+        #    ])
+        #    zip_data = [(id, nest) for id, nest in zip(uuid, nests)]
+        #    nests = self.spark_session.createDataFrame(zip_data, schema=schema)
 
         unioned_df = df.join(nests, uuid_col_name, "left")
         print('Joined Batch + Aspects')
@@ -946,6 +1029,7 @@ class genDataset:
         )
         return completion
 
+# !! broken
     def generate_aspect_mask(self, sentence_tokens, aspect_tokenized):
         mask = [0] * len(sentence_tokens)
         aspect_len = len(aspect_tokenized)
@@ -955,13 +1039,34 @@ class genDataset:
                     mask[j] = 1
         return mask
 
-    def batch_generate_aspect_masks(self, index): #input_ids,
+
+# !! broken
+    #def batch_generate_aspect_masks(self, index): #input_ids,
+    #    self.aspect_masks = []
+    #    for i, a in enumerate(self.aspects):
+    #        encoded_aspect_token = self.tokenizer.encode(a, add_special_tokens=False)
+    #        local_index = index[i] % self.batch_size
+    #        self.aspect_masks.append(
+    #            self.generate_aspect_mask(self.bert_tokens.data['input_ids'][local_index], encoded_aspect_token))
+
+    #    return self.aspect_masks
+
+
+    def batch_generate_aspect_masks(self, df): #input_ids,
         self.aspect_masks = []
-        for i, a in enumerate(self.aspects):
+        for a in self.aspects:
             encoded_aspect_token = self.tokenizer.encode(a, add_special_tokens=False)
-            local_index = index[i] % self.batch_size
+            #local_index = index[i] % self.batch_size
+            i = (
+                self.batch_df
+                .filter(col("aspectTerm") == a)
+                .select("batch_idx")
+                .first()
+                .batch_idx
+            )
+
             self.aspect_masks.append(
-                self.generate_aspect_mask(self.bert_tokens.data['input_ids'][local_index], encoded_aspect_token))
+                self.generate_aspect_mask(self.bert_tokens.data['input_ids'][i], encoded_aspect_token))
 
         return self.aspect_masks
 
@@ -983,7 +1088,10 @@ class genDataset:
 
     def nlp_batch_for_aspects(self, batch_input, feature_set):
         matching_features = self.pre_nlp[self.pre_nlp['comments'].isin(batch_input)]
-        matching_features = matching_features.set_index('comments').reindex(batch_input).reset_index()
+        try:
+            matching_features = matching_features.set_index('comments').reindex(batch_input).reset_index()
+        except:
+            print()
         pre_nlp_features = matching_features[feature_set]
         pre_nlp_features_list = pre_nlp_features.to_dict(
             orient='records')
@@ -1087,6 +1195,7 @@ class genDataset:
             formatted_prompt += f"Corresponding NLP features {index}: {combined_features}\n\n"
             formatted_prompt += f"Corresponding Aspect Terms {index}: {aspects}\n\n"
         return formatted_prompt
+
     def extract_polarity_implicitness(self, aspects):
         new_context = f'Given the sentence "{self.raw_input_array}", and this/these aspect term(s),"{aspects}'
         prompt = new_context + f'determine the polairty (positive, negative or neutral) of aspect term and if it is explicitely or implicitely expressed with respect to the whole sentence?'
@@ -1183,7 +1292,7 @@ class genDataset:
         ]
         final_train_df = self.spark_session.createDataFrame(rows, self.isa_schema)
 
-        final_train_df_columns = final_train_df.columns
+        final_train_df_columns = final_train_df.columnsMogrog
         base_df_columns = self.base_df.columns
         batch_df_columns = self.batch_df.columns
 #
@@ -1347,12 +1456,25 @@ class genDataset:
         # remaining_df = self.input_df
         while self.remaining_df.count() > 0:
             self.batch_df = self.remaining_df.limit(self.batch_size)
+            #w = Window.orderBy(desc("index"))
+            self.batch_df = (
+                self.batch_df
+                .withColumn("batch_key", lit(1))  # everyone in one group
+                .withColumn(
+                    "batch_idx",
+                    row_number().over(
+                        Window.partitionBy("batch_key")  # <- no more warning
+                        .orderBy(desc("index"))
+                    ) - 1
+                )
+                .drop("batch_key")
+            )
             #!!!!SET REMAINING DF TO BE SAVED AS A PARQUET UNTIL ITS DONE THEN DELETE IT SO SCORES DONT HAVE TO CONSTANTLY BE RECALCULATED?
             # ------------------------------------------
             print('Batch DF')
             self.batch_df.show(self.batch_size)
             raw_batch_array = self.batch_df.orderBy(col("index").desc()).select(self.raw_text_col).rdd.flatMap(lambda x: x).collect()
-            batch_index = self.batch_df.orderBy(col("index").desc()).select("index").rdd.flatMap(lambda x: x).collect()
+            #batch_index = self.batch_df.orderBy(col("index").desc()).select("index").rdd.flatMap(lambda x: x).collect()
 
             self.extract_text_tokens(raw_batch_array)
             nlp_feature_set = ['spaCy_tokens', 'POS', 'entities', 'labels', 'negations', 'LDA_aspect_prob']
@@ -1368,7 +1490,7 @@ class genDataset:
             self.aspects, self.batch_df = self.explode_df_v2(self.batch_df, raw_batch_array, self.raw_text_col,
                                                           self.aspects, 'aspectTerm', dict)
 
-            self.batch_df.cache() #To avoid lazy evaluation isses that cause a mismatch you cache to force execution
+            self.batch_df.cache() #To avoid lazy evaluation issues that cause a mismatch you cache to force execution
             print('The exploded batch df is now of size:', self.batch_df.count())
             # / Bootle Neck
 
@@ -1385,7 +1507,7 @@ class genDataset:
             dependencies = self.batch_df.select("dependencies").rdd.flatMap(lambda x: x).collect()
             negations = self.batch_df.select("negations").rdd.flatMap(lambda x: x).collect()
 
-            self.batch_generate_aspect_masks(self.index)
+            self.batch_generate_aspect_masks(self.batch_df)
             batch_features_2 = ['spaCy_tokens', 'POS', 'POS_tags', 'heads', 'dependencies', 'negations']
             batch_spaCy_features = [spaCy_tokens, POS, POS_tags, heads, dependencies, negations]
             batch_nlp = self.nlp_batch_for_implicitness(raw_text, batch_spaCy_features, self.aspects)
@@ -1413,36 +1535,9 @@ class genDataset:
 
 
 if __name__ == '__main__':
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("OPENAI_API_KEY is not set in the environment.")
-
-    raw_file_path = './data/raw/TTCommentExporter-7226101187500723498-201-comments.csv'
-    #stanza_path = "./data/gen/stanza-7226101187500723498-201.parquet"
-    debug_out_parquet_path = "./data/gen/debug_train_dataframe.parquet"
-
-    #out_parquet_path = "data/gen/train_dataframe.parquet"
-    out_pkl_path = './data/gen/Tiktok_Train_Implicit_Labeled_preprocess_finetune.pkl'
-
-    pre_args = parse_arguments(stanza=False, nltk=True, spacy=True)
-    preprocessor = NLPTextAnalyzer(args=pre_args)
-    comments = preprocessor.read_CSV(raw_file_path)
+    preprocessor = NLPTextAnalyzer(args=args)
+    comments = preprocessor.read_CSV(args.raw_file_path)
     nlp_feature_df = preprocessor.construct_nlp_feature_df(comments, 'comments')
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('-c', '--config', default='./config/genconfig.yaml', help='config file')
-    # parser.add_argument('-i', '--raw_file_path', default='/Users/jordanharris/Code/PycharmProjects/THOR-GEN/data/raw/raw_dev.csv')
-    parser.add_argument('-r', '--raw_file_path', default=raw_file_path)
-    parser.add_argument('-s', '--stanza_file_path', default='')  #stanza_path)
-
-    parser.add_argument('-r_col', '--raw_text_col', default='Comment')
-    parser.add_argument('-o', '--out_file_path', default=debug_out_parquet_path)
-    parser.add_argument('-o_col', '--out_text_col', default='raw_text')
-
-    parser.add_argument('-of', '--output_format', default='pkl', choices=['xml', 'json', 'pkl'])
-    parser.add_argument('-pkl', '--output_pkl_path', default=out_pkl_path)
-
-    args = parser.parse_args()
     gen = genDataset(args=args, pre_nlp=nlp_feature_df)
 
     gen.run()
