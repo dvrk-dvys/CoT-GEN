@@ -15,6 +15,10 @@ def inspect_sections(db, root):
         "lexical_features",
         "examples",
         "aspects",
+        "predictive_scores",
+        "predictive_contexts",
+        "aspect_scores",
+        "aspect_pairs",
     ):
         if not any(root.glob(f"[0-9]*/{name}.parquet")):
             continue
@@ -32,7 +36,18 @@ def inspect_sections(db, root):
     """)
     # Keep the original long view for comparing arbitrary contexts. The wide view
     # pairs each section score with each applicable parent-and-replies score.
-    db.execute("""
+    # Older runs may have only the original scores. Keep those views usable.
+    metrics = joins = ""
+    if any(root.glob("[0-9]*/predictive_scores.parquet")):
+        metrics = """, p.* EXCLUDE (section_id, sentence_id),
+                      pc.* EXCLUDE (section_id, sentence_id, context_id)"""
+        joins = """
+            LEFT JOIN predictive_scores p USING (section_id, sentence_id)
+            LEFT JOIN predictive_contexts pc
+              ON pc.section_id = s.section_id AND pc.sentence_id = s.sentence_id
+             AND pc.context_id = t.context_id
+        """
+    db.execute(f"""
         CREATE OR REPLACE VIEW comment_scores AS
         WITH threads AS (
             SELECT section_id, sentence_id, context_id,
@@ -44,8 +59,9 @@ def inspect_sections(db, root):
         SELECT s.section_id, s.sentence_id, s.parent_id, t.context_id, t.thread_size,
                s.text, s.shannon_entropy, s.mutual_information_score,
                t.contextual_mutual_information_score, s.surprisal, t.contextual_surprisal,
-               s.perplexity, t.contextual_perplexity
+               s.perplexity, t.contextual_perplexity {metrics}
         FROM scored_comments s LEFT JOIN threads t USING (section_id, sentence_id)
+        {joins}
         WHERE s.context_id = ''
     """)
     if any(root.glob("[0-9]*/aspects.parquet")):
@@ -67,6 +83,13 @@ def inspect_sections(db, root):
                   ON m.section_id = a.section_id AND m.sentence_id = a.sentence_id
                  AND m.aspect_id = a.aspect_id AND m.source_text = c.text
                  AND m.span_start = a.start AND m.span_end = a."end" AND m.term = a.term
+            """
+        if any(root.glob("[0-9]*/aspect_scores.parquet")):
+            masks += ", cost.aspect_surprisal, cost.aspect_token_count"
+            join += """
+                LEFT JOIN aspect_scores cost
+                  ON cost.section_id = a.section_id AND cost.sentence_id = a.sentence_id
+                 AND cost.aspect_id = a.aspect_id
             """
         db.execute(f"""
             CREATE OR REPLACE VIEW scored_aspects AS
@@ -195,9 +218,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("run", nargs="?", type=Path)
-    target.add_argument("--legacy", action="store_true", help="Refresh artifacts/inspect.duckdb")
+    target.add_argument("--legacy", action="store_true", help="Refresh artifacts/legacy.duckdb")
     args = parser.parse_args()
-    database = Path("artifacts/inspect.duckdb") if args.legacy else args.run / "tiktok.duckdb"
+    database = Path("artifacts/legacy.duckdb") if args.legacy else args.run / "tiktok.duckdb"
     with duckdb.connect(str(database)) as db:
         db.begin()
         if args.legacy:

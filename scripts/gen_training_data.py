@@ -1087,6 +1087,7 @@ evidence for the polarity and implicitness using the wording of this sentence.""
             write(lexical_features(data), output / "lexical_features.parquet")
 
         if prepare_only:
+            self.write_research_metrics(output, annotated=False)
             atomic_json(manifest, {"settings": settings, "status": "awaiting_annotations"})
             return settings
 
@@ -1102,8 +1103,367 @@ evidence for the polarity and implicitness using the wording of this sentence.""
                 inputs, output / "checkpoints", self.batch_size, provider, workers=self.workers
             )
             export_annotations(inputs, done, source, output)
+        self.write_research_metrics(output, annotated=bool(source))
         atomic_json(manifest, {"settings": settings, "status": "complete"})
         return settings
+
+    @staticmethod
+    def prediction_tokens(data: pl.DataFrame) -> pl.DataFrame:
+        """One prediction per word, including the first two words of short replies.
+
+        An empty history token marks the start of this comment. Whitespace never
+        produces an empty word. Shifts stop at the comment boundary regardless of
+        how comments were sorted. Measure character positions before lowercasing.
+        """
+        time = (
+            pl.col("Comment Time").str.strptime(pl.Datetime, "%d/%m/%Y, %H:%M:%S", strict=False)
+            if "Comment Time" in data.columns
+            else pl.lit(None, dtype=pl.Datetime)
+        )
+        return (
+            data.select(
+                "sentence_id",
+                time.alias("published"),
+                pl.col("text").str.extract_all(r"\s*\S+").alias("piece"),
+            )
+            .explode("piece")
+            .drop_nulls("piece")
+            .with_columns(
+                word=pl.col("piece").str.strip_chars_start(),
+                stop=pl.col("piece").str.len_chars().cum_sum().over("sentence_id"),
+            )
+            .with_columns(
+                start=pl.col("stop") - pl.col("word").str.len_chars(),
+                z=pl.col("word").str.to_lowercase(),
+            )
+            .with_columns(
+                y=pl.col("z").shift(1, fill_value="").over("sentence_id"),
+                x=pl.col("z").shift(2, fill_value="").over("sentence_id"),
+            )
+            .drop("piece")
+        )
+
+    @staticmethod
+    def calc_normalized_entropy() -> pl.Expr:
+        """Divide the original case-sensitive entropy by log2(number of words).
+
+        All distinct words give 1. One word or one repeated type gives 0.
+        """
+        return (
+            pl.when(pl.len() > 1)
+            .then(GenDataset.calc_shannon_entropy() / pl.len().log(2))
+            .otherwise(0.0)
+        )
+
+    @staticmethod
+    def calc_mean_pmi(tokens: pl.DataFrame) -> pl.DataFrame:
+        """Average log2[p(y,z) / (p_left(y) p_right(z))] over adjacent pairs.
+
+        Estimate both marginals on the same within-comment pairs in this section.
+        Unlike the historical weighted sum, each occurrence contributes one log ratio.
+        """
+        pairs = tokens.filter(pl.col("y") != "")
+        ratio = (pl.len().over("y", "z").cast(pl.Float64) * pl.len()) / (
+            pl.len().over("y").cast(pl.Float64) * pl.len().over("z")
+        )
+        return (
+            pairs.with_columns(pmi=ratio.log(2))
+            .group_by("sentence_id")
+            .agg(mean_pmi=pl.col("pmi").mean())
+        )
+
+    @staticmethod
+    def calc_leave_one_out_counts(tokens: pl.DataFrame) -> pl.DataFrame:
+        """Subtract the entire held-out comment, including repetitions and vocabulary.
+
+        For each target z, count its evidence after x y, after y and unconditionally.
+        Prefix counts include only prefixes with an actual continuation. A type that
+        occurs exclusively in this comment is absent from the reference vocabulary.
+        """
+
+        def remaining(*keys):
+            total = pl.len().over(*keys) if keys else pl.len()
+            return total - pl.len().over("sentence_id", *keys)
+
+        counts = tokens.with_columns(
+            n=remaining(),
+            nz=remaining("z"),
+            ny=remaining("y"),
+            nyz=remaining("y", "z"),
+            nxy=remaining("x", "y"),
+            nxyz=remaining("x", "y", "z"),
+        )
+        private_type = (pl.col("nz") == 0) & pl.struct("sentence_id", "z").is_first_distinct()
+        return counts.with_columns(
+            vocab=pl.col("z").n_unique() - private_type.sum().over("sentence_id")
+        )
+
+    @staticmethod
+    def calc_smoothed_probability() -> pl.Expr:
+        """Interpolate trigram, bigram and unigram evidence with four prior counts.
+
+        Add one count per observed reference type and one for the unknown-word
+        bucket. With an unseen prefix the estimate falls back exactly to the
+        shorter history. With no reference tokens there is no estimate.
+        """
+        col = pl.col
+        unigram = (col("nz") + 1.0) / (col("n") + col("vocab") + 1.0)
+        bigram = (col("nyz") + 4.0 * unigram) / (col("ny") + 4.0)
+        trigram = (col("nxyz") + 4.0 * bigram) / (col("nxy") + 4.0)
+        return pl.when(col("n") > 0).then(trigram)
+
+    @classmethod
+    def calc_leave_one_out_surprisal(cls, tokens: pl.DataFrame) -> pl.DataFrame:
+        """Keep individual word costs so each aspect can select its own evidence."""
+        return (
+            cls.calc_leave_one_out_counts(tokens)
+            .with_columns(probability=cls.calc_smoothed_probability())
+            .with_columns(bits=-pl.col("probability").log(2))
+        )
+
+    @classmethod
+    def calc_chronological_surprisal(cls, tokens: pl.DataFrame) -> pl.DataFrame:
+        """Predict each word from strictly earlier comments in this export.
+
+        Minimum timestamp rank minus one counts only earlier observations, even
+        when several comments share the same second. Count vocabulary growth at
+        each type's first timestamp, excluding that entire timestamp from scoring.
+        """
+        time = pl.col("published")
+        dated = tokens.drop_nulls("published")
+        growth = (
+            dated.with_columns(first_seen=time.min().over("z"))
+            .group_by("published")
+            .agg(new_types=pl.col("z").filter(pl.col("first_seen") == time).n_unique())
+            .sort("published")
+            .with_columns(vocab=pl.col("new_types").cum_sum().shift(1, fill_value=0))
+        )
+
+        def earlier(*keys):
+            rank = time.rank("min")
+            return (rank.over(*keys) if keys else rank) - 1
+
+        counts = dated.with_columns(
+            n=earlier(),
+            nz=earlier("z"),
+            ny=earlier("y"),
+            nyz=earlier("y", "z"),
+            nxy=earlier("x", "y"),
+            nxyz=earlier("x", "y", "z"),
+        ).join(growth, on="published")
+        return counts.group_by("sentence_id").agg(
+            chronological_surprisal=(-cls.calc_smoothed_probability().log(2)).mean(),
+            earlier_token_count=pl.col("n").first(),
+        )
+
+    @staticmethod
+    def calc_contextual_information_difference(
+        contexts: pl.DataFrame, predictions: pl.DataFrame
+    ) -> pl.DataFrame:
+        """Section bits minus thread bits for the same held-out words.
+
+        Use the held-out section probability as a prior for each local trigram.
+        With no other local observations of x y, the section estimate stands.
+        A positive difference means local evidence improved the prediction.
+        """
+        keys = ["context_id", "sentence_id"]
+        local = (
+            contexts.filter(pl.col("context_id") != "")
+            .select(keys)
+            .join(
+                predictions.select("sentence_id", "x", "y", "z", "probability", "bits"),
+                on="sentence_id",
+            )
+        )
+
+        def remaining(*history):
+            return pl.len().over("context_id", *history) - pl.len().over(*keys, *history)
+
+        probability = (remaining("x", "y", "z") + 4.0 * pl.col("probability")) / (
+            remaining("x", "y") + 4.0
+        )
+        return (
+            local.with_columns(local_bits=-probability.log(2), thread_reference_tokens=remaining())
+            .filter(pl.col("thread_reference_tokens") > 0)
+            .group_by(keys)
+            .agg(
+                thread_reference_tokens=pl.col("thread_reference_tokens").first(),
+                contextual_predictive_surprisal=pl.col("local_bits").mean(),
+                contextual_information_difference=(pl.col("bits") - pl.col("local_bits")).mean(),
+            )
+        )
+
+    @staticmethod
+    def calc_aspect_surprisal(aspects: pl.DataFrame, predictions: pl.DataFrame) -> pl.DataFrame:
+        """Mean held-out bits for the words overlapping this one exact occurrence.
+
+        In 'screen and screen', each screen has its own preceding words. Match
+        character ranges before aggregation so the two costs stay separate.
+        """
+        keys = ["sentence_id", "aspect_id"]
+        costs = predictions.select(
+            "sentence_id", pl.col("start").alias("word_start"), "stop", "bits"
+        )
+        values = (
+            aspects.select(*keys, "start", "end")
+            .join(costs, on="sentence_id")
+            .filter((pl.col("word_start") < pl.col("end")) & (pl.col("stop") > pl.col("start")))
+            .group_by(keys)
+            .agg(aspect_surprisal=pl.col("bits").mean(), aspect_token_count=pl.len())
+        )
+        return aspects.select(keys).join(values, on=keys, how="left")
+
+    @staticmethod
+    def calc_aspect_cooccurrence_mi(aspects: pl.DataFrame, comment_count: int) -> pl.DataFrame:
+        """Binary mutual information in bits for each observed pair of distinct terms.
+
+        Count each lowercased term once per comment. Include successfully annotated
+        comments with zero targets in the neither-present cell. Report joint support
+        alongside MI because even a single rare co-occurrence can be misleading.
+        """
+        terms = aspects.select("sentence_id", pl.col("term").str.to_lowercase()).unique()
+        terms = terms.with_columns(frequency=pl.len().over("term"))
+        pairs = (
+            terms.join(terms, on="sentence_id", suffix="_b")
+            .filter(pl.col("term") < pl.col("term_b"))
+            .group_by(pl.col("term").alias("term_a"), "term_b")
+            .agg(
+                count_a=pl.col("frequency").first().cast(pl.Int64),
+                count_b=pl.col("frequency_b").first().cast(pl.Int64),
+                cooccurrence_count=pl.len().cast(pl.Int64),
+            )
+            .with_columns(comment_count=pl.lit(comment_count, dtype=pl.Int64))
+        )
+        a, b, both, n = map(pl.col, ["count_a", "count_b", "cooccurrence_count", "comment_count"])
+
+        def contribution(cell, row, column):
+            ratio = cell.cast(pl.Float64) * n / (row.cast(pl.Float64) * column)
+            return pl.when(cell > 0).then(cell / n * ratio.log(2)).otherwise(0.0)
+
+        mi = (
+            contribution(both, a, b)
+            + contribution(a - both, a, n - b)
+            + contribution(b - both, n - a, b)
+            + contribution(n - a - b + both, n - a, n - b)
+        )
+        return pairs.with_columns(aspect_cooccurrence_mi=mi.clip(lower_bound=0.0)).sort(
+            "term_a", "term_b"
+        )
+
+    @staticmethod
+    def sentence_embeddings(texts: list[str]):
+        """Mean-pool the locally cached MiniLM model. Never send text or fetch weights."""
+        try:
+            import torch
+            from transformers import AutoModel, AutoTokenizer
+
+            name = "sentence-transformers/all-MiniLM-L6-v2"
+            tokenizer = AutoTokenizer.from_pretrained(name, local_files_only=True)
+            model = AutoModel.from_pretrained(
+                name, local_files_only=True, use_safetensors=True
+            ).eval()
+        except (ImportError, OSError) as exc:
+            print(f"Semantic novelty unavailable locally ({type(exc).__name__}).")
+            return None
+
+        vectors = []
+        with torch.inference_mode():
+            for start in range(0, len(texts), 32):
+                batch = tokenizer(
+                    texts[start : start + 32],
+                    padding=True,
+                    truncation=True,
+                    max_length=256,
+                    return_tensors="pt",
+                )
+                hidden = model(**batch).last_hidden_state
+                mask = batch.attention_mask.unsqueeze(-1)
+                pooled = (hidden * mask).sum(1) / mask.sum(1)
+                vectors.append(torch.nn.functional.normalize(pooled, dim=1))
+        return torch.cat(vectors).numpy()
+
+    @classmethod
+    def calc_semantic_novelty(cls, data: pl.DataFrame) -> pl.DataFrame:
+        """One minus maximum cosine similarity to a strictly earlier comment.
+
+        Compare within one section in blocks. Keep the nearest comment ID for
+        inspection. This estimates semantic distance, not factual originality.
+        """
+        schema = {
+            "sentence_id": pl.String,
+            "nearest_earlier_id": pl.String,
+            "semantic_novelty": pl.Float64,
+        }
+        dated = data.drop_nulls("published").sort("published", "sentence_id")
+        if dated.height < 2 or dated["published"].n_unique() < 2:
+            return pl.DataFrame(schema=schema)
+        vectors = cls.sentence_embeddings(dated["text"].to_list())
+        if vectors is None:
+            return pl.DataFrame(schema=schema)
+        import numpy as np
+
+        times = dated["published"].to_numpy()
+        ids = dated["sentence_id"].to_list()
+        results = []
+        for start in range(0, len(ids), 128):
+            stop = min(start + 128, len(ids))
+            similarities = vectors[start:stop] @ vectors[:stop].T
+            similarities[times[None, :stop] >= times[start:stop, None]] = -np.inf
+            for i, j in enumerate(similarities.argmax(axis=1)):
+                value = similarities[i, j]
+                if np.isfinite(value):
+                    results.append((ids[start + i], ids[j], float(1 - np.clip(value, -1, 1))))
+        return pl.DataFrame(results, schema=schema, orient="row")
+
+    @classmethod
+    def write_research_metrics(cls, output: Path, *, annotated: bool) -> None:
+        """Add independent research tables to one export. Leave all original files intact."""
+        data = pl.read_parquet(output / "comments.parquet")
+        contexts = pl.read_parquet(output / "comment_contexts.parquet")
+        tokens = cls.prediction_tokens(data)
+        predictions = cls.calc_leave_one_out_surprisal(tokens)
+        summary = (
+            predictions.with_columns(
+                word_count=pl.len().over("sentence_id", "word"),
+                comment_length=pl.len().over("sentence_id"),
+            )
+            .group_by("sentence_id")
+            .agg(
+                published=pl.col("published").first(),
+                normalized_entropy=cls.calc_normalized_entropy(),
+                predictive_surprisal=pl.col("bits").mean(),
+                reference_token_count=pl.col("n").first(),
+            )
+            .with_columns(predictive_perplexity=pl.lit(2.0).pow(pl.col("predictive_surprisal")))
+        )
+        dated = summary.select("sentence_id", "published").join(
+            data.select("sentence_id", "text"), on="sentence_id"
+        )
+        scores = data.select("sentence_id")
+        for frame in (
+            summary,
+            cls.calc_mean_pmi(tokens),
+            cls.calc_chronological_surprisal(tokens),
+            cls.calc_semantic_novelty(dated),
+        ):
+            scores = scores.join(frame, on="sentence_id", how="left", validate="1:1")
+        write(scores, output / "predictive_scores.parquet")
+        write(
+            cls.calc_contextual_information_difference(contexts, predictions),
+            output / "predictive_contexts.parquet",
+        )
+        if annotated:
+            issues = {
+                json.loads(path.read_text())["sentence_id"]
+                for path in (output / "annotation_issues").glob("*.json")
+            }
+            aspects = pl.read_parquet(output / "aspects.parquet")
+            write(cls.calc_aspect_surprisal(aspects, predictions), output / "aspect_scores.parquet")
+            valid = data.filter(~pl.col("sentence_id").is_in(list(issues)))
+            pairs = cls.calc_aspect_cooccurrence_mi(
+                aspects.join(valid.select("sentence_id"), on="sentence_id", how="semi"), len(valid)
+            )
+            write(pairs, output / "aspect_pairs.parquet")
 
 
 # Keep existing imports usable when exploring individual steps in a Python shell.
@@ -1126,6 +1486,12 @@ if __name__ == "__main__":
         description="Inspect a CSV, analyze one text, or generate a dataset with Polars."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--refresh-metrics",
+        type=Path,
+        metavar="RUN",
+        help="Recompute only additional research tables from saved Parquet files",
+    )
     mode.add_argument("--audit", type=Path, metavar="CSV", help="Print CSV counts and exit")
     mode.add_argument(
         "--inspect-text", metavar="TEXT", help="Print Stanza word annotations and exit"
@@ -1176,7 +1542,21 @@ if __name__ == "__main__":
         parser.error("Generation options require --raw-file-path")
 
     try:
-        if args.audit:
+        if args.refresh_metrics:
+            root = args.refresh_metrics
+            sections = (
+                [root]
+                if (root / "comments.parquet").exists()
+                else sorted(p.parent for p in root.glob("[0-9]*/comments.parquet"))
+            )
+            if not sections:
+                raise ValueError(f"No saved comments in {root}")
+            for section in sections:
+                print(f"Scoring {section}", flush=True)
+                GenDataset.write_research_metrics(
+                    section, annotated=(section / "aspects.parquet").exists()
+                )
+        elif args.audit:
             print(json.dumps(summarize(args.audit), indent=2))
 
         elif args.inspect_text is not None:
