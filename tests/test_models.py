@@ -20,6 +20,33 @@ def test_bio_spans_and_partial_token():
     assert align(offsets, [Span(start=10, end=12)])[0][-2] == IGNORE
 
 
+def test_inspection_mask_follows_occurrence_and_legacy_padding(tmp_path):
+    from transformers import BertTokenizerFast
+
+    from scripts.inspect_tiktok import inspect_mask
+
+    vocab = tmp_path / "vocab.txt"
+    vocab.write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhair\nand\nbat\n##tery\nlife\n")
+    tokenizer = BertTokenizerFast(vocab_file=str(vocab))
+    text = "Hair and hair"
+    tokens, mask, status = inspect_mask(tokenizer, text, "hair", 9, 13)
+    assert tokens == ["[CLS]", "hair", "and", "hair", "[SEP]"]
+    assert mask == [0, 0, 0, 1, 0] and status == "exact"
+    assert inspect_mask(tokenizer, text, "hair", None, None)[1:] == (None, "repeated_term")
+    assert inspect_mask(tokenizer, text, "air", None, None)[1:] == (None, "missing_term")
+    assert inspect_mask(tokenizer, text, "air", 1, 4)[1:] == ([0, 1, 0, 0, 0], "partial_token")
+
+    text = "battery life"
+    ids = tokenizer(text, padding="max_length", max_length=7).input_ids
+    tokens, mask, status = inspect_mask(tokenizer, text, text, None, None, ids)
+    assert tokens == ["[CLS]", "bat", "##tery", "life", "[SEP]", "[PAD]", "[PAD]"]
+    assert mask == [0, 1, 1, 1, 0, 0, 0] and status == "exact"
+    assert inspect_mask(tokenizer, text, text, None, None, ids[::-1])[1:] == (
+        None,
+        "token_ids_mismatch",
+    )
+
+
 def test_gradients_and_checkpoint(tmp_path, monkeypatch):
     from transformers import BertConfig, BertModel, BertTokenizerFast
 

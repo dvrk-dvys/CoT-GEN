@@ -153,7 +153,11 @@ def test_two_stage_extraction_and_resume(tmp_path, monkeypatch):
     """The same phrase can occur twice, with two different labels, in two identical texts."""
     from types import SimpleNamespace
 
-    from scripts.gen_training_data import AspectResponse, GenDataset, ImplicitnessPolarityResponse
+    from scripts.gen_training_data import (
+        ExtractionResponse,
+        GenDataset,
+        ImplicitnessPolarityResponse,
+    )
 
     calls = []
     review = BatchResponse.model_validate_json(FIXTURE.read_bytes())
@@ -164,15 +168,22 @@ def test_two_stage_extraction_and_resume(tmp_path, monkeypatch):
         prompt = messages[0]["content"]
         rows = json.loads(messages[1]["content"])
         calls.append(response_format)
-        if response_format is AspectResponse:
+        if response_format is ExtractionResponse:
             assert "which words or phrases are the aspect terms?" in prompt
+            assert "Never calculate character offsets" in prompt
             assert all(set(r) == {"sentence_id", "text"} for r in rows)
             data = {
                 "comments": [
                     {
                         "sentence_id": row["sentence_id"],
                         "aspects": [
-                            a.model_dump(include={"term", "start", "end", "evidence"})
+                            dict(
+                                term=a.term,
+                                evidence=a.evidence,
+                                occurrence=(1 if a.start == 0 else 2)
+                                if row["text"] == "screen and screen"
+                                else None,
+                            )
                             for a in by_id[row["sentence_id"]].aspects
                         ],
                     }
@@ -188,7 +199,9 @@ def test_two_stage_extraction_and_resume(tmp_path, monkeypatch):
             labels = []
             for row in rows:
                 for a in row["aspects"]:
-                    assert set(a) == {"aspect_id", "term", "start", "end"}
+                    assert set(a) == {"aspect_id", "term", "occurrence"}
+                    if row["sentence_id"] == "003":
+                        assert (a["aspect_id"], a["occurrence"]) == (0, 2)
                     labels.append(
                         dict(
                             sentence_id=row["sentence_id"],
@@ -213,10 +226,10 @@ def test_two_stage_extraction_and_resume(tmp_path, monkeypatch):
     run.run()
     # The first stage survived the timeout. The last batch has no targets.
     assert calls == [
-        AspectResponse,
+        ExtractionResponse,
         ImplicitnessPolarityResponse,
         ImplicitnessPolarityResponse,
-        AspectResponse,
+        ExtractionResponse,
     ]
     rows = pl.read_parquet(tmp_path / "examples.parquet").to_dicts()
     results = {r["sentence_id"]: r for r in rows}
@@ -370,20 +383,20 @@ def test_generated_split_preserves_review_and_keeps_repeated_text_together(tmp_p
     assert (first / "examples.parquet").read_bytes() == original
 
 
-def test_extraction_recovers_unique_stale_offset_and_flags_ambiguous_spans(tmp_path, monkeypatch):
-    from scripts.gen_training_data import AspectResponse, GenDataset
+def test_extraction_locates_unique_term_and_flags_ambiguous_spans(tmp_path, monkeypatch):
+    from scripts.gen_training_data import ExtractionResponse, GenDataset
 
     calls = []
 
     def fake_request(self, prompt, rows, schema):
-        assert schema is AspectResponse
+        assert schema is ExtractionResponse
         ids = [row["sentence_id"] for row in rows]
         calls.append(ids)
-        return AspectResponse(
+        return ExtractionResponse(
             comments=[
                 {
                     "sentence_id": sid,
-                    "aspects": [{"term": "screen", "start": 99, "end": 105, "evidence": "test"}],
+                    "aspects": [{"term": "screen", "occurrence": None, "evidence": "test"}],
                 }
                 for sid in ids
             ]
@@ -400,6 +413,46 @@ def test_extraction_recovers_unique_stale_offset_and_flags_ambiguous_spans(tmp_p
     assert not result["ambiguous"].aspects
     assert calls == [["unique", "ambiguous"], ["ambiguous"], ["ambiguous"]]
     (issue,) = (tmp_path / "annotation_issues").glob("*.json")
-    assert json.loads(issue.read_text())["sentence_id"] == "ambiguous"
+    details = json.loads(issue.read_text())
+    assert details["sentence_id"] == "ambiguous"
+    assert "Missing occurrence" in details["reason"]
     assert gen.batch_extract_aspects(rows) == result
     assert len(calls) == 3
+
+
+def test_local_offsets_use_source_spelling_and_count_whole_terms_only():
+    from scripts.gen_training_data import AspectCandidate, locate_aspect
+
+    text = "🙂 chair, Hair and hair. C++ is next."
+    assert set(AspectCandidate.model_fields) == {"term", "occurrence", "evidence"}
+    for term, occurrence, expected in [
+        ("hair", 1, "Hair"),
+        ("hair", 2, "hair"),
+        ("C++", None, "C++"),
+    ]:
+        candidate = AspectCandidate(term=term, occurrence=occurrence, evidence="test")
+        span = locate_aspect(text, candidate)
+        assert span.start == text.index(expected, 8)
+        assert text[span.start : span.end] == span.term == expected
+
+    for term, occurrence in [("air", None), ("hair", 0), ("hair", 3), ("", None)]:
+        with pytest.raises(ValueError):
+            locate_aspect(text, AspectCandidate(term=term, occurrence=occurrence, evidence="test"))
+
+
+def test_overlapping_terms_explain_why_alignment_failed():
+    from scripts.gen_training_data import ExtractionResponse, align_extracted_aspects
+
+    result = ExtractionResponse(
+        comments=[
+            dict(
+                sentence_id="x",
+                aspects=[
+                    dict(term=term, occurrence=None, evidence="test")
+                    for term in ["life", "battery life"]
+                ],
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="Overlapping terms"):
+        align_extracted_aspects(result, {"x": "good battery life"})

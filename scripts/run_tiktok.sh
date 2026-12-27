@@ -5,13 +5,14 @@ cd "$(dirname "$0")/.."
 run=${1:?Supply a path such as artifacts/runs/tiktok-20261227}
 action=${2:?Choose stage, prepare, generate, inspect, split, train, evaluate, all or resume}
 python=.venv/bin/python
+model=${TIKTOK_OPENAI_MODEL:-gpt-4o}
 export OMP_NUM_THREADS=2
 export HF_HUB_OFFLINE=1
 
 case "$action" in
   generate|all|resume)
     if [[ ${3:-} != --allow-remote ]]; then
-      echo "Paid GPT-4o annotation requires --allow-remote." >&2
+      echo "Paid $model annotation requires --allow-remote." >&2
       exit 2
     fi
     ;;
@@ -80,43 +81,22 @@ PY
 
 generate_sections() {
   local csv section
+  local stanza_args=(--stanza)
+  if [[ ${TIKTOK_INCLUDE_STANZA:-0} == 1 ]]; then
+    stanza_args+=(--include-stanza-in-prompts)
+  fi
   for csv in "$run"/inputs/*.csv; do
     section=$(basename "$csv" .csv)
-    echo "$(date)  Generating section $section  $1"
+    echo "$(date)  Generating section $section  $model  ${stanza_args[*]}  $1"
     env -u OPENAI_API_KEY "$python" -u scripts/gen_training_data.py \
-      --raw-file-path "$csv" --output "$run/$section" --stanza \
+      --raw-file-path "$csv" --output "$run/$section" "${stanza_args[@]}" \
       --batch-size 10 --workers "${TIKTOK_ANNOTATION_WORKERS:-1}" \
-      --openai-model gpt-4o "$1"
+      --openai-model "$model" "$1"
   done
 }
 
 inspect_sections() {
-  UV_CACHE_DIR=.cache/uv uv run --no-sync --with duckdb==1.5.6 python - "$run" <<'PY'
-import sys
-from pathlib import Path
-import duckdb
-root = Path(sys.argv[1]).resolve()
-with duckdb.connect(str(root / "tiktok.duckdb")) as db:
-    for name in ("comments", "comment_contexts", "information_scores", "lexical_features",
-                 "examples", "aspects"):
-        if not any(root.glob(f"[0-9]*/{name}.parquet")):
-            continue
-        path = str(root / f"[0-9]*/{name}.parquet").replace("'", "''")
-        db.execute(f"""
-            CREATE OR REPLACE VIEW {name} AS
-            SELECT split_part(filename, '/', -2) AS section_id, * EXCLUDE (filename)
-            FROM read_parquet('{path}', filename=true, union_by_name=true)
-        """)
-    db.execute("""
-        CREATE OR REPLACE VIEW scored_comments AS
-        SELECT section_id, sentence_id, parent_id, context_id, text,
-               shannon_entropy, mutual_information_score, surprisal, perplexity
-        FROM information_scores JOIN comments USING (section_id, sentence_id)
-    """)
-    db.sql("SELECT section_id, count(*) AS comments FROM comments GROUP BY 1 ORDER BY 1").show()
-    db.sql("SHOW TABLES").show()
-    print(root / "tiktok.duckdb")
-PY
+  UV_CACHE_DIR=.cache/uv uv run --no-sync --with duckdb==1.5.6 python -m scripts.inspect_tiktok "$run"
 }
 
 split_dataset() {

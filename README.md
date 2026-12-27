@@ -87,8 +87,8 @@ One file, read top to bottom, no imports from the training package. It replaces 
 | 1 | **Audit** | Count duplicate IDs, repeated text, multiline fields, blanks |
 | 2 | **Lexical** | Optional CPU English Stanza — lemmas, POS, dependencies, NER |
 | 3 | **Context** | Build reply trees from parent/child comment IDs |
-| 4 | **Info scores** | Entropy, mutual information, surprisal, perplexity — global *and* per-context |
-| 5 | **Aspects** | OpenAI structured output finds the named spans a comment talks about |
+| 4 | **Info scores** | Entropy per comment. Mutual information, surprisal and perplexity for the whole section and each reply thread |
+| 5 | **Aspects** | GPT quotes each term and identifies repeated mentions. Python locates the exact character range |
 | 6 | **Polarity + implicitness** | A second OpenAI pass scores sentiment per aspect, explicit or implicit |
 | 7 | **Checkpoint** | Every batch is ID + span validated and saved before the next request |
 | 8 | **Export** | `comments.parquet`, `information_scores.parquet`, `examples.parquet`, `manifest.json` |
@@ -178,6 +178,8 @@ caffeinate -i .venv/bin/python -u -m cot_gen train \
 
 🗂️ TikTok and SemEval train on **polarity + implicitness**. ACOS trains on **polarity only** — it carries no implicitness labels.
 
+The TikTok launcher defaults to `gpt-4o`. To try another model, set `export TIKTOK_OPENAI_MODEL=gpt-6-luna` before starting a fresh run. Stanza stays local unless you set `export TIKTOK_INCLUDE_STANZA=1` to send selected word features with both prompts. Changes to prompts, models or Stanza settings require a new run directory.
+
 🔄 If generation stops partway, rerun the same `generate --allow-remote` command with the **same `$RUN`** — completed batches are reused — then continue from `split`.
 
 ---
@@ -196,11 +198,22 @@ caffeinate -i .venv/bin/python -u -m cot_gen train \
 ```bash
 bash scripts/run_tiktok.sh "$RUN" inspect   # writes $RUN/tiktok.duckdb
 ```
+
+Open `$RUN/tiktok.duckdb` and select `comment_scores` for side-by-side scores or `scored_aspects` for the same comments with their targets. A NULL contextual score means there was no reply thread.
+
+With the cached `bert-base-uncased` tokenizer, [inspection](scripts/inspect_tiktok.py) adds `bert_tokens`, `aspect_mask` and `mask_status`. Each 1 selects a token for that occurrence. `partial_token` marks a boundary inside a token. The training Parquet keeps character spans so each model can tokenize independently.
+
 ```sql
-SELECT sentence_id, text, unnest(aspects) AS target
-FROM read_parquet('artifacts/datasets/semeval14.parquet')
-WHERE sentence_id = 'Laptops:train:2339';
+SELECT text, term, mutual_information_score, contextual_mutual_information_score,
+       bert_tokens, aspect_mask, mask_status, polarity, implicit,
+       thread_size, surprisal, contextual_surprisal
+FROM scored_aspects
+WHERE contextual_mutual_information_score IS NOT NULL
+ORDER BY mutual_information_score DESC
+LIMIT 20;
 ```
+
+The older Spark export is in `artifacts/inspect.duckdb`. Its `annotations` view preserves the original mask in `original_aspect_mask`. Missing or repeated terms without an unambiguous span have a NULL repaired mask. Pair `aspect_mask` with `bert_tokens`. The older `tokens` column contains spaCy tokens.
 
 ---
 
