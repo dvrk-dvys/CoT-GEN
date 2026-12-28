@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="422" viewBox="0 0 1000 422" role="img" aria-labelledby="title description">
+<title id="title">Two different TikTok evaluations</title>
+<desc id="description">With the targets given, aligned information scores add 1.80 points over length controls. When GLiNER finds its own targets, 56 of 288 reference targets match on both span and labels.</desc>
+<rect width="1000" height="422" rx="18" fill="#f6f7f4"/>
+<g font-family="system-ui, sans-serif" fill="#142f3b">
+<path d="M518 36V388" stroke="#cad6d7"/>
+<g font-size="14" font-weight="700" letter-spacing="2"><text x="32" y="46" fill="#06645b">01 / SUPPLIED TARGETS</text><text x="550" y="46" fill="#84431a">02 / RAW COMMENTS</text></g>
+<g font-size="24" font-weight="700"><text x="32" y="84">Frozen Flan-T5 probe</text><text x="550" y="84">Native GLiNER</text></g>
+<g font-size="16"><text x="32" y="114">Implicitness macro F1 across 288 targets</text><text x="550" y="114">How many reference targets were recovered?</text></g>
+<text x="32" y="164" font-size="16">Text</text><rect x="140" y="151" width="264" height="14" rx="4" fill="#dde6e5"/><rect x="140" y="151" width="137.78" height="14" rx="4" fill="#4c7585"/><text x="484" y="164" text-anchor="end" font-size="17" font-weight="600">52.19%</text>
+<text x="32" y="208" font-size="16">+ lengths</text><rect x="140" y="195" width="264" height="14" rx="4" fill="#dde6e5"/><rect x="140" y="195" width="138.60" height="14" rx="4" fill="#4c7585"/><text x="484" y="208" text-anchor="end" font-size="17" font-weight="600">52.50%</text>
+<text x="32" y="252" font-size="16">+ shuffled</text><rect x="140" y="239" width="264" height="14" rx="4" fill="#dde6e5"/><rect x="140" y="239" width="138.60" height="14" rx="4" fill="#4c7585"/><text x="484" y="252" text-anchor="end" font-size="17" font-weight="600">52.50%</text>
+<text x="32" y="296" font-size="16">+ aligned</text><rect x="140" y="283" width="264" height="14" rx="4" fill="#dde6e5"/><rect x="140" y="283" width="143.34" height="14" rx="4" fill="#007b6b"/><text x="484" y="296" text-anchor="end" font-size="17" font-weight="600">54.30%</text>
+<text x="550" y="156" font-size="16">Reference targets</text><text x="965" y="156" text-anchor="end" font-weight="700" font-size="18">288</text><rect x="550" y="166" width="415" height="13" rx="4" fill="#e9e2d9"/><rect x="550" y="166" width="415.00" height="13" rx="4" fill="#af6027"/>
+<text x="550" y="218" font-size="16">Exact span matches</text><text x="965" y="218" text-anchor="end" font-weight="700" font-size="18">156</text><rect x="550" y="228" width="415" height="13" rx="4" fill="#e9e2d9"/><rect x="550" y="228" width="224.79" height="13" rx="4" fill="#af6027"/>
+<text x="550" y="280" font-size="16">Span + both labels correct</text><text x="965" y="280" text-anchor="end" font-weight="700" font-size="18">56</text><rect x="550" y="290" width="415" height="13" rx="4" fill="#e9e2d9"/><rect x="550" y="290" width="80.69" height="13" rx="4" fill="#af6027"/>
+<g font-size="20" font-weight="700"><text x="32" y="352" fill="#06645b">+1.80 points over lengths</text><text x="550" y="352" fill="#84431a">17.00% end-to-end F1</text></g>
+<g font-size="15" fill="#405769"><text x="32" y="382">Bars span 0–100%. One shuffled control.</text><text x="550" y="382">371 predicted spans across 395 comments.</text></g></g></svg>

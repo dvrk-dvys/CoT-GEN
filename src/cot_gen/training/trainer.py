@@ -7,7 +7,9 @@ import torch
 from torch.utils.data import DataLoader
 
 from cot_gen.data.dataset import AspectDataset
+from cot_gen.evaluation.metrics import evaluate
 from cot_gen.models.registry import MODELS, create
+from cot_gen.tracking import track
 
 
 def update(optimizer, parameters, count):
@@ -28,7 +30,9 @@ def epoch(model, loader, optimizer=None, accumulate=1):
     if training:
         optimizer.zero_grad(set_to_none=True)
     with torch.set_grad_enabled(training):
-        for batch in loader:
+        for index, batch in enumerate(loader, 1):
+            if training and index % 250 == 0:
+                print(f"Training batch {index}/{len(loader)}", flush=True)
             parts = []
             for loss in model.loss_parts(batch):
                 if not torch.isfinite(loss):
@@ -52,6 +56,12 @@ def epoch(model, loader, optimizer=None, accumulate=1):
 
 
 def train(args):
+    args.training_method = args.training_method or MODELS[args.model].training
+    with track(args) as run_log:
+        train_epochs(args, run_log)
+
+
+def train_epochs(args, run_log):
     torch.manual_seed(args.seed)
 
     def loader(split):
@@ -68,7 +78,16 @@ def train(args):
     output = args.output or Path("artifacts/runs") / args.model
     if output.exists():
         raise ValueError("Run directory exists. Choose a new --output.")
+    if run_log:
+        run_log.metrics(
+            {
+                "train_sentences": len(train_loader.dataset),
+                "validation_sentences": len(valid_loader.dataset),
+            }
+        )
     model = create(args.model, args)
+    if getattr(model, "features", None):
+        model.features.fit(train_loader.dataset.examples)
     optimizer = torch.optim.AdamW(
         (p for p in model.parameters() if p.requires_grad), lr=args.lr, foreach=False
     )
@@ -79,10 +98,33 @@ def train(args):
         loss = epoch(model, train_loader, optimizer, args.accumulate)
         val = epoch(model, valid_loader)
         record = {"epoch": number, "train_loss": loss, "validation_loss": val}
+        if args.model == "bert" and hasattr(model, "bio"):
+            predictions = []
+            for batch in valid_loader:
+                predictions.extend(
+                    model.predict(
+                        batch.texts,
+                        batch.targets,
+                        sentence_ids=[r.sentence_id for r in batch.examples],
+                    )
+                )
+            scores = evaluate(valid_loader.dataset.examples, predictions, "gold")
+            record.update(
+                {k: scores[k] for k in ("implicitness_macro_f1", "F1_SA", "F1_ISA", "F1_ESA")}
+            )
         print(json.dumps(record), flush=True)
         with (output / "history.jsonl").open("a") as log:
             log.write(json.dumps(record) + "\n")
-        if val < best:
+        if run_log:
+            run_log.epoch(record)
+        primary = record.get("implicitness_macro_f1")
+        criterion = -primary if primary is not None else val
+        if criterion < best:
             model.save(output)
-            best = val
+            best = criterion
             (output / "best.json").write_text(json.dumps(record))
+    if run_log:
+        run_log.checkpoint(output)
+        if args.register_as:
+            run_log.register(args.register_as)
+        (output / "mlflow-run-id").write_text(run_log.id + "\n")

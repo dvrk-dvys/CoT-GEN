@@ -13,6 +13,7 @@ from cot_gen.evaluation import calibration
 from cot_gen.evaluation.metrics import evaluate
 from cot_gen.models.registry import MODELS, create, validate
 from cot_gen.schemas import Aspect, Example, Span
+from cot_gen.tracking import EXPERIMENT, track
 
 
 def parser_for(action, parser=None):
@@ -25,11 +26,20 @@ def parser_for(action, parser=None):
     p.add_argument("--reasoning", choices=("direct", "thor"), default="direct")
     p.add_argument("--download", action="store_true", help="Allow model downloads on cache miss")
     if action != "predict":
+        p.add_argument("--experiment", default=EXPERIMENT)
+        p.add_argument("--run-name")
+        p.add_argument("--no-mlflow", action="store_true", help="Skip local experiment tracking")
         p.add_argument(
             "--domain", choices=("laptops", "restaurants"), help="Select a SemEval domain"
         )
         p.add_argument("--dataset", default="semeval14", help="semeval14, acos or a Parquet path")
     if action == "train":
+        p.add_argument(
+            "--features",
+            default="none",
+            help="BERT: none, lengths, information, or comma-separated metrics",
+        )
+        p.add_argument("--register-as", help="Version the best checkpoint in the local registry")
         p.add_argument("--training-method", choices=("full", "lora"))
         p.add_argument("--epochs", type=int, default=1)
         p.add_argument("--accumulate", type=int, default=8)
@@ -56,6 +66,9 @@ def parser_for(action, parser=None):
             )
             p.add_argument("--split", choices=("validation", "test", "review"), default="test")
         else:
+            p.add_argument(
+                "--section-id", help="Training video ID or SemEval domain (Laptops or Restaurants)"
+            )
             p.add_argument("--text", required=True)
             p.add_argument("--span", nargs=2, type=int, action="append", metavar=("START", "END"))
     return p
@@ -83,7 +96,12 @@ def predict_rows(args, names, examples):
             targets = batch.targets if args.targets == "gold" else None
             if target_rows is not None:
                 targets = target_rows[start : start + args.batch_size]
-            rows = model.predict(batch.texts, targets)
+            if name == "bert" and getattr(model, "features", None) and args.action == "evaluate":
+                rows = model.predict(
+                    batch.texts, targets, sentence_ids=[r.sentence_id for r in records]
+                )
+            else:
+                rows = model.predict(batch.texts, targets)
             for i, (text, row) in enumerate(zip(batch.texts, rows, strict=True)):
                 keys = {p.key for p in row}
                 if len(keys) != len(row) or any(not 0 <= s < e <= len(text) for s, e in keys):
@@ -126,31 +144,40 @@ def run(args):
     if args.action == "train":
         from cot_gen.training.trainer import train
 
+        if args.features != "none" and args.model != "bert":
+            raise ValueError("Numerical features require BERT")
+        if args.no_mlflow and args.register_as:
+            raise ValueError("--register-as requires MLflow tracking")
         train(args)
         return
     if args.action == "evaluate":
-        examples = AspectDataset(args.dataset, args.split, args.limit, args.domain).examples
-        predictions = predict_rows(args, names, examples)
-        if args.fit_calibration:
-            params = {
-                "signature": signature,
-                "temperatures": calibration.fit(examples, predictions),
+        with track(args) as run_log:
+            examples = AspectDataset(args.dataset, args.split, args.limit, args.domain).examples
+            predictions = predict_rows(args, names, examples)
+            if args.fit_calibration:
+                params = {
+                    "signature": signature,
+                    "temperatures": calibration.fit(examples, predictions),
+                }
+                save_json(args.fit_calibration, params)
+            if temperatures:
+                predictions = calibration.apply(predictions, temperatures)
+            report = {
+                **signature,
+                "dataset": args.dataset.name,
+                "domain": args.domain,
+                "split": args.split,
+                "sentences": len(examples),
+                "temperatures": temperatures,
+                **evaluate(examples, predictions, args.targets),
             }
-            save_json(args.fit_calibration, params)
-        if temperatures:
-            predictions = calibration.apply(predictions, temperatures)
-        report = {
-            **signature,
-            "dataset": args.dataset.name,
-            "domain": args.domain,
-            "split": args.split,
-            "sentences": len(examples),
-            "temperatures": temperatures,
-            **evaluate(examples, predictions, args.targets),
-        }
-        if args.report:
-            save_json(args.report, report)
-        return report
+            if args.report:
+                save_json(args.report, report)
+            if run_log:
+                run_log.evaluation(report)
+                if args.fit_calibration:
+                    run_log.client.log_dict(run_log.id, params, "calibration.json")
+            return report
     aspects = [
         Aspect(aspect_id=i, term=args.text[s:e], start=s, end=e, implicit=None, polarity="conflict")
         for i, (s, e) in enumerate(args.span or [])

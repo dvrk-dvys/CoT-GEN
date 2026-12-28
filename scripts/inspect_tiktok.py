@@ -3,7 +3,22 @@
 import argparse
 from pathlib import Path
 
+import polars as pl
+
 from scripts.gen_training_data import aspect_matches
+
+
+def export_raw_tiktok(source: Path, output: Path):
+    """Keep the original CSV columns, empty strings and duplicate rows before staging."""
+    paths = [
+        path
+        for path in sorted(source.glob("TTCommentExporter-*-comments*.csv"))
+        if "cleaned" not in path.name
+    ]
+    if not paths:
+        raise FileNotFoundError(f"No original TikTok exports in {source}")
+    raw = pl.concat([pl.read_csv(path, infer_schema=False).fill_null("") for path in paths])
+    raw.write_parquet(output)
 
 
 def inspect_sections(db, root):
@@ -223,7 +238,11 @@ if __name__ == "__main__":
     database = Path("artifacts/legacy.duckdb") if args.legacy else args.run / "tiktok.duckdb"
     with duckdb.connect(str(database)) as db:
         db.begin()
-        if args.legacy:
+        if args.raw:
+            parquet = database.with_name("raw_tiktok.parquet")
+            export_raw_tiktok(Path("data/raw"), parquet)
+            db.execute("CREATE OR REPLACE TABLE raw_tiktok AS FROM read_parquet(?)", [str(parquet)])
+        elif args.legacy:
             inspect_legacy(db, Path("data/gen/train_dataframe.parquet"))
         else:
             inspect_sections(db, args.run.resolve())

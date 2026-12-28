@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import AutoModel, AutoTokenizer
 
+from cot_gen.data.information import COLUMNS, FusionFeatures
 from cot_gen.schemas import POLARITIES, Prediction, Span
 
 from .base import device_for
@@ -61,8 +62,19 @@ class Model(nn.Module):
         )
         size = self.encoder.config.hidden_size
         self.bio = nn.Linear(size, 3)
-        self.implicit = nn.Linear(2 * size, 2)
-        self.polarity = nn.Linear(2 * size, 3)
+        self.features = None
+        self.section_id = getattr(args, "section_id", None)
+        if args.checkpoint and (args.checkpoint / "fusion.json").exists():
+            self.features = FusionFeatures.load(args.checkpoint / "fusion.json")
+        elif getattr(args, "features", "none") != "none":
+            self.features = FusionFeatures(args.features)
+        width = 2 * size
+        if self.features:
+            self.numeric = nn.Sequential(nn.Linear(len(COLUMNS), 32), nn.GELU())
+            self.fusion = nn.Sequential(nn.Linear(width + 32, 128), nn.GELU())
+            width = 128
+        self.implicit = nn.Linear(width, 2)
+        self.polarity = nn.Linear(width, 3)
         if args.checkpoint:
             self.load_state_dict(load_file(str(args.checkpoint / "bert.safetensors")))
         self.to(self.device)
@@ -79,8 +91,12 @@ class Model(nn.Module):
         hidden = self.encoder(**encoded.to(self.device)).last_hidden_state
         return hidden, self.bio(hidden), offsets
 
-    def classify(self, sequence, positions):
+    def classify(self, sequence, positions, text, span, sid, training=False):
         pooled = torch.cat([sequence[0], sequence[positions].mean(0)])
+        if self.features:
+            values = self.features.vector(text, span, sid, training)
+            numeric = self.numeric(pooled.new_tensor(values))
+            pooled = self.fusion(torch.cat([pooled, numeric]))
         return self.implicit(pooled), self.polarity(pooled)
 
     def loss(self, batch):
@@ -92,7 +108,9 @@ class Model(nn.Module):
             for a, pos in zip(ex.aspects, groups, strict=True):
                 if a.polarity == "conflict":
                     continue
-                i, p = self.classify(hidden[row], pos)
+                i, p = self.classify(
+                    hidden[row], pos, ex.text, a, ex.sentence_id, ex.split == "train"
+                )
                 pol.append((p, POLARITIES.index(a.polarity)))
                 if a.implicit is not None:
                     imp.append((i, int(a.implicit)))
@@ -114,7 +132,7 @@ class Model(nn.Module):
         yield self.loss(batch)
 
     @torch.inference_mode()
-    def predict(self, texts, targets=None):
+    def predict(self, texts, targets=None, *, sentence_ids=None):
         self.eval()
         hidden, bio, offsets = self.encode(texts)
         if targets is None:
@@ -127,7 +145,8 @@ class Model(nn.Module):
             _, groups = align(offsets[row], spans)
             predictions = []
             for a, pos in zip(spans, groups, strict=True):
-                i, p = self.classify(hidden[row], pos)
+                sid = sentence_ids[row] if sentence_ids else (self.section_id or "")
+                i, p = self.classify(hidden[row], pos, texts[row], a, sid)
                 prob = i.softmax(-1)[1].item()
                 predictions.append(
                     Prediction(
@@ -143,6 +162,8 @@ class Model(nn.Module):
         return result
 
     def save(self, path):
+        if self.features:
+            self.features.save(path / "fusion.json")
         save_file(
             {k: v.detach().cpu().contiguous() for k, v in self.state_dict().items()},
             str(path / "bert.safetensors"),

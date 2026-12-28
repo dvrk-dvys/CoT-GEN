@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import polars as pl
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 if TYPE_CHECKING:
     from stanza import Document, Pipeline
@@ -186,12 +186,28 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class AspectCandidate(StrictModel):
+class ReasoningStep(StrictModel):
+    """A short explanation grounded in words or grammatical features of the comment."""
+
+    explanation: str
+
+
+class ExplainedDecision(StrictModel):
+    reasoning_steps: list[ReasoningStep]
+
+    @field_validator("reasoning_steps")
+    @classmethod
+    def require_evidence(cls, steps):
+        if not steps or any(not step.explanation.strip() for step in steps):
+            raise ValueError("Each decision needs a nonempty explanation")
+        return steps
+
+
+class AspectCandidate(ExplainedDecision):
     """The first prompt quotes the term. Only repeated terms need an occurrence number."""
 
     term: str
     occurrence: int | None
-    evidence: str
 
 
 class CommentCandidates(StrictModel):
@@ -232,6 +248,7 @@ class AspectSpan(StrictModel):
 
 class AspectTerm(AspectSpan):
     evidence: str
+    reasoning_steps: list[ReasoningStep] = Field(default_factory=list)
 
 
 class CommentAspects(StrictModel):
@@ -248,15 +265,22 @@ class AspectResponse(StrictModel):
 Polarity = Literal["positive", "negative", "neutral", "conflict"]
 
 
+class Implicitness(ExplainedDecision):
+    implicitness: bool
+
+
+class PolarityDecision(ExplainedDecision):
+    polarity: Polarity
+
+
 class AspectLabel(StrictModel):
-    """The second prompt must identify the exact occurrence it classifies."""
+    """Keep both decisions on the same occurrence even if the response is reordered."""
 
     sentence_id: str
     aspect_id: int
-    polarity: Polarity
-    implicit: bool
+    polarity: PolarityDecision
+    implicitness: Implicitness
     opinion_words: str | None
-    evidence: str
 
 
 class ImplicitnessPolarityResponse(StrictModel):
@@ -270,6 +294,10 @@ class AspectAnnotation(AspectSpan):
     implicit: bool
     opinion_words: str | None
     evidence: str
+    # Older recorded annotations contain only the combined evidence string.
+    aspect_reasoning_steps: list[ReasoningStep] = Field(default_factory=list)
+    implicitness_reasoning_steps: list[ReasoningStep] = Field(default_factory=list)
+    polarity_reasoning_steps: list[ReasoningStep] = Field(default_factory=list)
 
 
 class CommentAnnotation(StrictModel):
@@ -337,7 +365,13 @@ def locate_aspect(text: str, candidate: AspectCandidate) -> AspectTerm:
     if not 1 <= number <= len(matches):
         raise ValueError(f"Occurrence {number} for {term!r} exceeds range 1..{len(matches)}")
     start, end = matches[number - 1]
-    return AspectTerm(term=text[start:end], start=start, end=end, evidence=candidate.evidence)
+    return AspectTerm(
+        term=text[start:end],
+        start=start,
+        end=end,
+        evidence=" ".join(step.explanation for step in candidate.reasoning_steps),
+        reasoning_steps=candidate.reasoning_steps,
+    )
 
 
 def align_extracted_aspects(response: ExtractionResponse, inputs: dict[str, str]) -> AspectResponse:
@@ -490,7 +524,9 @@ def export_annotations(
         row = annotations[sid]
         aspects = []
         for idx, a in enumerate(sorted(row.aspects, key=lambda a: a.start)):
-            item = a.model_dump(exclude={"evidence"})
+            item = a.model_dump(
+                include={"term", "start", "end", "implicit", "polarity", "opinion_words"}
+            )
             # A conflict still identifies a span. It has no single class label.
             if a.polarity == "conflict":
                 item["implicit"] = None
@@ -718,7 +754,14 @@ In "Screen and screen", the first is occurrence 1 and the second is occurrence 2
 Select each relevant occurrence separately. Never calculate character offsets.
 List terms in text order without overlap. Give brief evidence
 identifying the words that point to each target. Return an empty aspects list if
-there is no named target. Never invent an unnamed target or assign polarity here."""
+there is no named target. Never invent an unnamed target or assign polarity here.
+
+If LDA (Latent Dirichlet Allocation) features are provided, they describe topics
+as distributions over words. Use their probabilities as clues to relevance.
+Do not infer missing features. Return only the specified JSON object with a
+comments array. Each aspect has term, occurrence and reasoning_steps. Each
+reasoning_steps list gives concise explanations of the textual or grammatical
+evidence for selecting that particular target."""
 
     @staticmethod
     def polarity_implicitness_prompt() -> str:
@@ -777,7 +820,14 @@ Use conflict only for irreconcilable positive and negative sentiment toward the 
 occurrence. Set implicit true when the opinion is inferred and false when directly
 expressed. This flag concerns the opinion, even when the target is explicitly named.
 Copy opinion_words from the sentence if present, otherwise use null. Give brief
-evidence for the polarity and implicitness using the wording of this sentence."""
+evidence for the polarity and implicitness using the wording of this sentence.
+
+Return only the specified JSON object with a labels array for later parsing.
+For each occurrence provide both a polarity decision and an implicitness decision.
+Each decision has its own reasoning_steps list of brief explanations. For polarity
+cite the words or situation conveying the sentiment. For implicitness explain
+whether those words express the opinion directly or imply it in context.
+Use head and deprel to connect opinion words to their targets when supplied."""
 
     @cached_property
     def client(self):
@@ -789,6 +839,36 @@ evidence for the polarity and implicitness using the wording of this sentence.""
         load_credentials(Path(".env"))
         return OpenAI(max_retries=2, timeout=90)
 
+    @staticmethod
+    def batch_messages(role, rows, schema):
+        """Rebuild the question and feature list for the actual batch, including retries."""
+        feature_set = sorted(
+            {key for row in rows for word in row.get("nlp_features", []) for key in word}
+        )
+        nlp_batch = json.dumps(rows, ensure_ascii=False)
+        if feature_set:
+            role += (
+                f"\nThe NLP features you will be looking at are {feature_set}. "
+                "Assess each sentence with the Stanza features at its own sentence_id."
+            )
+        else:
+            role += "\nNo NLP features were supplied for this batch."
+        if schema is ExtractionResponse:
+            question = (
+                f"Given these {len(rows)} sentences and available NLP features {nlp_batch}, "
+                "which words or phrases are the aspect terms? For each aspect term, "
+                "provide reasoning_steps explaining the evidence for its selection."
+            )
+        else:
+            count = sum(len(row["aspects"]) for row in rows)
+            question = (
+                f"Given these sentences, available NLP features and key aspect terms {nlp_batch}, "
+                f"with input length {len(rows)} comments and {count} supplied targets, "
+                "determine the polarity of each aspect term and whether the sentiment is "
+                "explicitly or implicitly expressed with respect to the whole sentence."
+            )
+        return [{"role": "system", "content": role}, {"role": "user", "content": question}]
+
     def prompt_gpt(self, prompt: str, rows: list[dict], schema: type[Reply]) -> Reply:
         """Send a single structured request, with source data in the user message."""
         from openai import ContentFilterFinishReasonError, LengthFinishReasonError
@@ -797,10 +877,7 @@ evidence for the polarity and implicitness using the wording of this sentence.""
             result = self.client.beta.chat.completions.parse(
                 model=self.model,
                 response_format=schema,
-                messages=[
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": json.dumps(rows, ensure_ascii=False)},
-                ],
+                messages=self.batch_messages(prompt, rows, schema),
             )
         except (ContentFilterFinishReasonError, LengthFinishReasonError) as exc:
             raise ValueError(type(exc).__name__) from exc
@@ -960,10 +1037,20 @@ evidence for the polarity and implicitness using the wording of this sentence.""
                         term=aspect.term,
                         start=aspect.start,
                         end=aspect.end,
-                        polarity=label.polarity,
-                        implicit=label.implicit,
+                        polarity=label.polarity.polarity,
+                        implicit=label.implicitness.implicitness,
                         opinion_words=label.opinion_words,
-                        evidence=f"Aspect: {aspect.evidence}\nSentiment: {label.evidence}",
+                        aspect_reasoning_steps=aspect.reasoning_steps,
+                        implicitness_reasoning_steps=label.implicitness.reasoning_steps,
+                        polarity_reasoning_steps=label.polarity.reasoning_steps,
+                        evidence=(
+                            f"Aspect: {aspect.evidence}\nImplicitness: "
+                            + " ".join(
+                                step.explanation for step in label.implicitness.reasoning_steps
+                            )
+                            + "\nPolarity: "
+                            + " ".join(step.explanation for step in label.polarity.reasoning_steps)
+                        ),
                     )
                 )
             comments.append(CommentAnnotation(sentence_id=sid, aspects=aspect_annotations))
@@ -1051,7 +1138,7 @@ evidence for the polarity and implicitness using the wording of this sentence.""
             "comments": len(inputs),
             "annotation_source": source,
             "stanza": self.stanza,
-            "annotations": digest(response.model_dump()) if response else None,
+            "annotations": digest(response.model_dump(exclude_unset=True)) if response else None,
             "prompt": {
                 "aspects": digest(self.aspect_prompt()),
                 "polarity_implicitness": digest(self.polarity_implicitness_prompt()),

@@ -9,7 +9,7 @@ A new project needs a small Python package, a reproducible installation and one 
 | [Dev Container](../.devcontainer/) | Rename the environment in the JSON file. For a project without Spark, remove the JRE and the two Spark environment variables. Keep the narrow build context and non-root user. |
 | [Python configuration](../pyproject.toml), [.python-version](../.python-version) | Rename the project and package discovery pattern. Remove the research extras and CPU index. Choose one supported Python minor version for the file, `requires-python` and Docker base image. |
 | [Scripts](../scripts/) and [CI](../.github/workflows/checks.yml) | Copy only the two shell scripts and update the package path in `check.sh`. Keep the uv versions in CI and Docker aligned. Run the same checks locally and in CI. |
-| [.gitignore](../.gitignore), [.env.example](../.env.example) | Replace project-specific file patterns and credential names. Copy only an empty example. Adapt [the allowlist](../scripts/gen_training_data.py#L361) if needed. |
+| [.gitignore](../.gitignore), [.env.example](../.env.example) | Replace project-specific file patterns and credential names. Copy only an empty example. Adapt [the allowlist](../scripts/gen_training_data.py#L395) if needed. |
 | README, docs, tests and optional `AGENTS.md` | Write the new project's purpose, commands, boundaries and one deterministic test. Leave CoT-GEN's data, model files, local environments and lockfile here. |
 
 Create `src/<package>/__init__.py` and `tests/test_smoke.py`. Use a valid Python identifier for the package. Run these once after editing the manifest, before creating the container.
