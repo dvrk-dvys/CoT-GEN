@@ -4,7 +4,16 @@
 
 [Experiment queue](#experiment-queue) · [Run 04 and 05](#semeval-commands) · [Results](#validation-results) · [Setup](#setup) · [TikTok](#tiktok-pipeline) · [Models](#model-package) · [06–13](#remaining-experiments) · [Metrics](#information-metrics) · [DuckDB](#duckdb) · [MLflow](#local-mlflow)
 
-The project builds on [THOR-ISA](https://github.com/scofield7419/THOR-ISA) and [Fei et al. (ACL 2023)](https://arxiv.org/abs/2305.11255).
+## 📋 Table of Contents
+- [What's inside](#-whats-inside)
+- [Dev Container quick start](#-dev-container-quick-start)
+- [The generator script](#-the-generator-script-gen_training_datapy)
+- [Information theory metrics](#information-theory-metrics)
+- [The model package](#-the-model-package-cot_gen)
+- [A full run, end to end](#-a-full-run-end-to-end)
+- [Results & inspection](#-results--inspection)
+- [Project layout](#-project-layout)
+- [Docs](#-docs)
 
 > yea i found that paper to be a bit convoluted. it came out right when chatgpt got big and for many of us nlp scientists we flet like our science was dead cuy an llm of the right size can literally just do what we were painstakingly trying to make though nlp nli science. but i would like to see the llm as a tool rather than an end all be all. especially with my realignment with network analysis. which an llm cant do. it could write a scipt to analyze a network. but only if it knew to do so or was givent he write context to do so. i would like to provide the perfect playground for extracting information from mathematical and statistivacal structure rather than just brute force surveillance and privacy violations.
 
@@ -135,11 +144,93 @@ BERT needs a trained `--checkpoint` for prediction. Flan-T5 uses the base weight
 
 ## TikTok pipeline
 
-The [Polars generator](scripts/gen_training_data.py) and [model package](src/cot_gen/) share Parquet files. The generator audits CSVs, runs English Stanza locally and calculates comment and reply scores. One OpenAI prompt extracts targets, then another labels each occurrence. The generator validates IDs and offsets and saves completed batches. Explanations stay in `original_annotations` for review.
+## Information theory metrics
 
-### Reuse the completed run
+<details>
+<summary>📎 <strong>All 15 metrics at a glance</strong> — click to expand</summary>
 
-These commands read the existing labels and weights without calling OpenAI. The first uses the trained adapter from 01. The other two repeat 02 and 03 and create new MLflow runs.
+| Metric | Scope | Intuition |
+| --- | --- | --- |
+| **Shannon entropy** | One comment | How lexically diverse is this comment, on its own? |
+| **Mutual information** | Whole section | Do adjacent words pair up more than chance across the *entire* discussion? |
+| **Surprisal** | Whole section | How many bits of "surprise" per word, given what the whole discussion has already said? |
+| **Perplexity** | Whole section | Roughly how many equally-likely next words the model was choosing between |
+| **Contextual mutual information** | Parent + immediate replies | Same question as mutual information, but scoped to just this one reply thread |
+| **Contextual surprisal** | Parent + immediate replies | Same question as surprisal, but scoped to just this one reply thread |
+| **Contextual perplexity** | Parent + immediate replies | Same question as perplexity, but scoped to just this one reply thread |
+| **`normalized_entropy`** | One comment | Entropy rescaled 0–1 by comment length, so short and long comments compare fairly |
+| **`mean_pmi`** | Whole section | Average "these two words show up together more/less than chance" signal across the comment |
+| **`predictive_surprisal` / `predictive_perplexity`** | Every *other* comment (leave-one-out) | Surprisal computed without letting a comment see itself — a fairer held-out estimate |
+| **`chronological_surprisal`** | Strictly earlier comments | Could we have predicted this reply using only what had been posted *before* it? |
+| **`contextual_information_difference`** | Thread vs. whole section | Did the immediate thread actually make this comment easier to predict than the whole discussion did? |
+| **`semantic_novelty`** | Every earlier comment, via embeddings | Is this comment saying something semantically new, or just rephrasing an earlier one? |
+| **`aspect_surprisal`** | One aspect occurrence | How surprising are specifically the words around *this* mention of an aspect? |
+| **`aspect_cooccurrence_mi`** | Pairs of aspect terms | Do these two aspects get talked about together more than chance would predict? |
+
+</details>
+
+### Non-contextual
+
+We estimate word probabilities using **every comment in the video’s export**. How predictable is this comment’s language relative to the entire discussion?
+
+### Contextual
+
+We recalculate those probabilities using **the parent comment and its immediate replies**. How predictable is this comment’s language relative to its immediate conversation?
+
+| Metric | Reference population |
+| --- | --- |
+| Shannon entropy | Individual comment |
+| Mutual information | Entire comment section |
+| Surprisal | Entire comment section |
+| Perplexity | Entire comment section |
+| Contextual mutual information | Parent and immediate replies |
+| Contextual surprisal | Parent and immediate replies |
+| Contextual perplexity | Parent and immediate replies |
+
+### What each metric is actually telling us
+
+| Metric | High score | Low score |
+| --- | --- | --- |
+| **Entropy** | More diverse vocabulary | More repetitive vocabulary |
+| **Mutual information** | Stronger accumulated statistical associations between adjacent words | Weaker accumulated associations |
+| **Surprisal** | Less predictable continuations of observed word sequences | More predictable continuations, including sequences observed only once |
+| **Perplexity** | More effective next-word possibilities | Fewer effective next-word possibilities |
+
+Each aspect inherits these **original comment scores**. Compare comments of similar length in similarly sized threads. The [original estimator](scripts/gen_training_data.py#L653) includes the scored comment, so a word pair seen only once gives its observed continuation zero surprisal. Comments under three words also receive zero surprisal by convention.
+
+### Additional research metrics
+
+The [predictive estimator](scripts/gen_training_data.py#L1176) holds out **the entire comment**, resets word history at each boundary and scores every word, including the first two. It smooths word frequencies with one count per type and one for unseen words. Each longer history starts with four counts of evidence from the shorter one. An unseen history falls back to the shorter estimate.
+
+| DuckDB column | What it measures |
+| --- | --- |
+| [`normalized_entropy`](scripts/gen_training_data.py#L1147) | Entropy divided by log₂(word count). A single word scores zero. |
+| [`mean_pmi`](scripts/gen_training_data.py#L1159) | Mean pointwise mutual information of adjacent word pairs within comments, using section frequencies. |
+| [`predictive_surprisal`](scripts/gen_training_data.py#L1216) | Mean bits per word using all other comments in the section. `predictive_perplexity` is 2 raised to this value. |
+| [`chronological_surprisal`](scripts/gen_training_data.py#L1225) | Mean bits per word using only earlier comments. Posts with identical timestamps cannot predict one another. |
+| [`contextual_information_difference`](scripts/gen_training_data.py#L1260) | Predictive section bits minus thread bits. Positive values mean local context helped. Sparse thread counts borrow strength from the held-out section estimate. |
+| [`semantic_novelty`](scripts/gen_training_data.py#L1386) | One minus cosine similarity to the most similar earlier comment in the section. Inspect `nearest_earlier_id` to see the comparison. |
+| [`aspect_surprisal`](scripts/gen_training_data.py#L1297) | Mean predictive bits for words overlapping **this occurrence** of an aspect. Two targets in one comment can score differently. |
+| [`aspect_cooccurrence_mi`](scripts/gen_training_data.py#L1317) | Mutual information between the presence of two terms across successfully annotated comments. Check `cooccurrence_count` for sample size. |
+
+In PyCharm's **CoT-GEN Parquet → inspect → main → views**, open `comments` for the first six scores, `annotations` for individual occurrences, `aspect_pairs` for observed pairs and `lexical_features` for Stanza words. NULL means insufficient evidence or missing inputs. Semantic novelty needs the training dependencies and locally cached `sentence-transformers/all-MiniLM-L6-v2`. It uses up to 256 tokens per comment.
+
+New runs calculate these automatically. The local PyCharm database (`artifacts/inspect.duckdb`) reads the cleaned run below. To recalculate just its scores, run this command and reload the data grid.
+
+```bash
+RUN=artifacts/runs/tiktok-20261227-230712
+OMP_NUM_THREADS=2 .venv/bin/python scripts/gen_training_data.py --refresh-metrics "$RUN"
+```
+
+### Research TODOs
+
+- [ ] Validate smoothing weights on held-out discussions and compare against a pretrained language model.
+- [ ] Build a graph linking aspect occurrences, related concepts and reply branches.
+- [ ] Trace when a concept first appears, where it spreads and how sentiment changes over time.
+
+---
+
+## 🤖 The model package (`cot_gen`)
 
 ```bash
 RUN=artifacts/runs/tiktok-20261227-230712
@@ -271,14 +362,7 @@ Open `artifacts/runs/tiktok-20261227-230712/tiktok.duckdb` in PyCharm. Use `comm
 bash scripts/run_tiktok.sh artifacts/runs/tiktok-20261227-230712 inspect
 ```
 
-**Non-contextual** scores use the entire video discussion. **Contextual** scores use a parent and its immediate replies. A reply with children can appear in both local conversations. A null contextual score means there was no matching thread.
-
-| Generator metric | Reference population | Reading a high score |
-| --- | --- | --- |
-| Shannon entropy | Individual comment | More diverse vocabulary |
-| Mutual information | Whole section or local conversation | Stronger accumulated associations between adjacent words |
-| Surprisal | Whole section or local conversation | Less predictable observed continuations |
-| Perplexity | Same as surprisal | More effective next-word possibilities, calculated as 2 raised to surprisal |
+Open `$RUN/tiktok.duckdb` and select `comment_scores` for side-by-side scores or `scored_aspects` for the same comments with their targets. Both views left-join in the [additional research metrics](#additional-research-metrics) — `predictive_surprisal`, `chronological_surprisal`, `contextual_information_difference`, `semantic_novelty` on `comment_scores`; `aspect_surprisal` on `scored_aspects` — when those Parquet files exist for the run. A NULL contextual score means there was no reply thread; a NULL research metric means the run predates `--refresh-metrics` or that score's inputs were unavailable.
 
 These historical scores include the comment being measured. A unique sequence can therefore get zero surprisal. The model experiments recompute the [predictive features](#information-metrics) separately.
 
@@ -292,16 +376,30 @@ ORDER BY mutual_information_score DESC
 LIMIT 20;
 ```
 
-A `1` in `aspect_mask` selects a token in `bert_tokens` for that occurrence. Check `mask_status` for partial tokens or a missing tokenizer. The [inspection script](scripts/inspect_tiktok.py) uses a cached BERT tokenizer. The separate `artifacts/inspect.duckdb` holds the historical Spark export and `raw_tiktok`.
+For the historical Spark export, `python -m scripts.inspect_tiktok --legacy` builds a separate `artifacts/legacy.duckdb` with the original and repaired masks.
 
-## Local MLflow
+---
 
-Runs are saved to `artifacts/mlflow/` even when the dashboard is closed. Start the server from the repository root and open [MLflow](http://127.0.0.1:5001).
+## 🗂️ Project layout
 
-```bash
-MLFLOW_ENABLE_TELEMETRY=false .venv/bin/mlflow server \
-  --host 127.0.0.1 --port 5001 --workers 1 \
-  --backend-store-uri "sqlite:///$PWD/artifacts/mlflow/mlflow.db"
+```text
+CoT-GEN/
+├── .devcontainer/          🐳 CPU dev environment (Dockerfile + uv)
+├── scripts/
+│   ├── gen_training_data.py   🏷️ CSV → context → scores → Stanza → annotations
+│   ├── prepare_dataset.py     📥 SemEval / ACOS benchmark import
+│   ├── run_tiktok.sh          🎬 stage → generate → split → inspect orchestration
+│   ├── bootstrap.sh / check.sh  ⚙️ setup & CI checks
+├── src/cot_gen/
+│   ├── data/                  dataset conversion, loading, batching
+│   ├── models/                BERT · Flan-T5 · GLiNER · Jev adapters + registry
+│   ├── training/               optimization loop & checkpoints
+│   ├── evaluation/             metrics & temperature calibration
+│   └── cli.py / __main__.py    `python -m cot_gen`
+├── tests/                  synthetic fixtures + recorded responses
+├── legacy/                 retained Spark generator & earlier experiments
+├── config/, data/          historical settings & corpora
+└── artifacts/              🚫 gitignored: runs, checkpoints, reports
 ```
 
 | Experiment | What to look for |
