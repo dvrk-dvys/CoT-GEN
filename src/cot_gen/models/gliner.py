@@ -19,7 +19,13 @@ class Model:
             self.model.create_schema()
             .entities(
                 {
-                    "aspect": "A named target of an opinion, including a product, service, or feature."
+                    "aspect": (
+                        "A word or phrase naming who or what the writer expresses an opinion "
+                        "about, directly or indirectly. Targets include people, creators, "
+                        "communities, affinity groups, cohorts, movements, beliefs, behaviors, "
+                        "events, posts, products, services, and features. Select the target "
+                        "itself, not a group merely mentioned as the audience or speaker."
+                    )
                 }
             )
             .entity_attributes(

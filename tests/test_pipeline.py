@@ -166,7 +166,12 @@ def test_two_stage_extraction_and_resume(tmp_path, monkeypatch):
     def parse(*, model, response_format, messages):
         assert model == "simulated"
         prompt = messages[0]["content"]
-        rows = json.loads(messages[1]["content"])
+        question = messages[1]["content"]
+        rows, _ = json.JSONDecoder().raw_decode(question[question.index("[") :])
+        assert "No NLP features" in prompt
+        assert "reasoning_steps" in prompt
+        if response_format is ImplicitnessPolarityResponse:
+            assert f"{sum(len(r['aspects']) for r in rows)} supplied targets" in question
         calls.append(response_format)
         if response_format is ExtractionResponse:
             assert "which words or phrases are the aspect terms?" in prompt
@@ -179,7 +184,7 @@ def test_two_stage_extraction_and_resume(tmp_path, monkeypatch):
                         "aspects": [
                             dict(
                                 term=a.term,
-                                evidence=a.evidence,
+                                reasoning_steps=[{"explanation": a.evidence}],
                                 occurrence=(1 if a.start == 0 else 2)
                                 if row["text"] == "screen and screen"
                                 else None,
@@ -206,10 +211,14 @@ def test_two_stage_extraction_and_resume(tmp_path, monkeypatch):
                         dict(
                             sentence_id=row["sentence_id"],
                             aspect_id=a["aspect_id"],
-                            polarity="positive" if a["aspect_id"] == 0 else "negative",
-                            implicit=True,
+                            polarity=dict(
+                                polarity="positive" if a["aspect_id"] == 0 else "negative",
+                                reasoning_steps=[{"explanation": "test opinion"}],
+                            ),
+                            implicitness=dict(
+                                implicitness=True, reasoning_steps=[{"explanation": "indirect"}]
+                            ),
                             opinion_words=None,
-                            evidence="test opinion",
                         )
                     )
             data = {"labels": labels[::-1]}
@@ -238,6 +247,10 @@ def test_two_stage_extraction_and_resume(tmp_path, monkeypatch):
     assert results["003"]["aspects"][0]["start"] == 11
     assert "First mention" in results["002"]["original_annotations"]
     assert "test opinion" in results["002"]["original_annotations"]
+    first = json.loads(results["002"]["original_annotations"])["aspects"][0]
+    assert first["aspect_reasoning_steps"][0]["explanation"] == "First mention"
+    assert first["implicitness_reasoning_steps"][0]["explanation"] == "indirect"
+    assert first["polarity_reasoning_steps"][0]["explanation"] == "test opinion"
     with pytest.raises(ValueError, match="settings changed"):
         generate(CSV, tmp_path, model="simulated", allow_remote=True, max_aspects=2)
 
@@ -252,10 +265,11 @@ def test_wrong_aspect_labels_rejected(tmp_path, monkeypatch, ids):
                 dict(
                     sentence_id="x",
                     aspect_id=i,
-                    polarity="neutral",
-                    implicit=False,
+                    polarity=dict(polarity="neutral", reasoning_steps=[{"explanation": "test"}]),
+                    implicitness=dict(
+                        implicitness=False, reasoning_steps=[{"explanation": "test"}]
+                    ),
                     opinion_words=None,
-                    evidence="test",
                 )
                 for i in ids
             ]
@@ -396,7 +410,13 @@ def test_extraction_locates_unique_term_and_flags_ambiguous_spans(tmp_path, monk
             comments=[
                 {
                     "sentence_id": sid,
-                    "aspects": [{"term": "screen", "occurrence": None, "evidence": "test"}],
+                    "aspects": [
+                        {
+                            "term": "screen",
+                            "occurrence": None,
+                            "reasoning_steps": [{"explanation": "test"}],
+                        }
+                    ],
                 }
                 for sid in ids
             ]
@@ -424,20 +444,27 @@ def test_local_offsets_use_source_spelling_and_count_whole_terms_only():
     from scripts.gen_training_data import AspectCandidate, locate_aspect
 
     text = "🙂 chair, Hair and hair. C++ is next."
-    assert set(AspectCandidate.model_fields) == {"term", "occurrence", "evidence"}
+    assert set(AspectCandidate.model_fields) == {"term", "occurrence", "reasoning_steps"}
     for term, occurrence, expected in [
         ("hair", 1, "Hair"),
         ("hair", 2, "hair"),
         ("C++", None, "C++"),
     ]:
-        candidate = AspectCandidate(term=term, occurrence=occurrence, evidence="test")
+        candidate = AspectCandidate(
+            term=term, occurrence=occurrence, reasoning_steps=[{"explanation": "test"}]
+        )
         span = locate_aspect(text, candidate)
         assert span.start == text.index(expected, 8)
         assert text[span.start : span.end] == span.term == expected
 
     for term, occurrence in [("air", None), ("hair", 0), ("hair", 3), ("", None)]:
         with pytest.raises(ValueError):
-            locate_aspect(text, AspectCandidate(term=term, occurrence=occurrence, evidence="test"))
+            locate_aspect(
+                text,
+                AspectCandidate(
+                    term=term, occurrence=occurrence, reasoning_steps=[{"explanation": "test"}]
+                ),
+            )
 
 
 def test_overlapping_terms_explain_why_alignment_failed():
@@ -448,7 +475,7 @@ def test_overlapping_terms_explain_why_alignment_failed():
             dict(
                 sentence_id="x",
                 aspects=[
-                    dict(term=term, occurrence=None, evidence="test")
+                    dict(term=term, occurrence=None, reasoning_steps=[{"explanation": "test"}])
                     for term in ["life", "battery life"]
                 ],
             )
@@ -456,3 +483,24 @@ def test_overlapping_terms_explain_why_alignment_failed():
     )
     with pytest.raises(ValueError, match="Overlapping terms"):
         align_extracted_aspects(result, {"x": "good battery life"})
+
+
+def test_stanza_features_in_both_live_questions(tmp_path):
+    from scripts.gen_training_data import (
+        ExtractionResponse,
+        GenDataset,
+        ImplicitnessPolarityResponse,
+    )
+
+    generator = GenDataset(CSV, tmp_path, max_aspects=2)
+    row = dict(sentence_id="x", text="great screen", nlp_features=[dict(head=2, deprel="amod")])
+    role, question = generator.batch_messages(generator.aspect_prompt(), [row], ExtractionResponse)
+    assert 'per sentence is "2"' in role["content"]
+    assert "['deprel', 'head']" in role["content"]
+    assert "amod" in question["content"]
+    row["aspects"] = [dict(term="screen", aspect_id=0, occurrence=1)]
+    role, question = generator.batch_messages(
+        generator.polarity_implicitness_prompt(), [row], ImplicitnessPolarityResponse
+    )
+    assert "['deprel', 'head']" in role["content"]
+    assert "amod" in question["content"] and "1 supplied targets" in question["content"]

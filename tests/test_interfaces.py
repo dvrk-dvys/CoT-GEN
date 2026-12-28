@@ -205,6 +205,7 @@ def test_offline_evaluation_domains_and_report(tmp_path, monkeypatch):
     result = cli.run(
         args(
             "evaluate",
+            "--no-mlflow",
             "--model",
             "flan-t5-base",
             "--dataset",
